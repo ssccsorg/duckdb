@@ -9,7 +9,6 @@
 #pragma once
 
 #include "duckdb/optimizer/column_binding_replacer.hpp"
-#include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 
@@ -31,17 +30,27 @@ struct TopNWindowEliminationParameters {
 	bool can_be_null = false;
 	//! The number of semantic window partitions
 	idx_t partition_count = 0;
+	//! Whether operators below the window can produce the same base-table row ID more than once
+	bool row_ids_may_have_duplicates = false;
 };
 
-class TopNWindowElimination : public BaseColumnPruner {
+class TopNWindowElimination : public LogicalOperatorVisitor {
 public:
 	explicit TopNWindowElimination(ClientContext &context, Optimizer &optimizer,
 	                               optional_ptr<column_binding_map_t<unique_ptr<BaseStatistics>>> stats_p);
 
 	unique_ptr<LogicalOperator> Optimize(unique_ptr<LogicalOperator> op);
 
+	//! Whether a rewrite used late materialization, which leaves the input of its aggregate to be pruned afterwards
+	bool UsedLateMaterialization() const {
+		return any_late_materialization;
+	}
+
+	//	Returns the <= index for TopN, if any
+	//	Note that it can return 0 if the filter removes all rows!
+	static optional_idx CanOptimize(LogicalOperator &op, ClientContext &client);
+
 private:
-	bool CanOptimize(LogicalOperator &op);
 	unique_ptr<LogicalOperator> OptimizeInternal(unique_ptr<LogicalOperator> op, ColumnBindingReplacer &replacer);
 
 	unique_ptr<LogicalOperator> CreateAggregateOperator(LogicalWindow &window, vector<unique_ptr<Expression>> args,
@@ -58,6 +67,8 @@ private:
 	                                vector<ColumnBinding> &new_bindings);
 	unique_ptr<Expression> CreateAggregateExpression(vector<unique_ptr<Expression>> aggregate_params, bool requires_arg,
 	                                                 const TopNWindowEliminationParameters &params) const;
+	bool AggregateKeepsZeroSign(const LogicalWindow &window, const vector<unique_ptr<Expression>> &payload,
+	                            const TopNWindowEliminationParameters &params) const;
 	unique_ptr<Expression> CreateRowNumberGenerator(unique_ptr<Expression> aggregate_column_ref) const;
 	void AddStructExtractExprs(vector<unique_ptr<Expression>> &exprs, const LogicalType &struct_type,
 	                           const unique_ptr<BoundColumnRefExpression> &aggregate_column_ref) const;
@@ -72,13 +83,14 @@ private:
 
 	// Semi-join reduction methods
 	unique_ptr<LogicalOperator> TryPrepareLateMaterialization(const LogicalWindow &window,
-	                                                          vector<unique_ptr<Expression>> &args);
+	                                                          vector<unique_ptr<Expression>> &args,
+	                                                          TopNWindowEliminationParameters &params);
 	unique_ptr<LogicalOperator> ConstructLHS(LogicalGet &rhs, vector<ProjectionIndex> &projections) const;
-	static unique_ptr<LogicalOperator> ConstructJoin(unique_ptr<LogicalOperator> lhs, unique_ptr<LogicalOperator> rhs,
-	                                                 idx_t rhs_rowid_idx,
-	                                                 const TopNWindowEliminationParameters &params);
+	unique_ptr<LogicalOperator> ConstructJoin(unique_ptr<LogicalOperator> lhs, unique_ptr<LogicalOperator> rhs,
+	                                          idx_t aggregate_offset, const TopNWindowEliminationParameters &params);
 	bool CanUseLateMaterialization(const LogicalWindow &window, vector<unique_ptr<Expression>> &args,
-	                               vector<ProjectionIndex> &projections, vector<reference<LogicalOperator>> &stack);
+	                               vector<ProjectionIndex> &projections, vector<reference<LogicalOperator>> &stack,
+	                               TopNWindowEliminationParameters &params);
 	bool ExtractSingleBinding(unique_ptr<Expression> *expr, ColumnBinding &binding,
 	                          bool require_direct_column_ref = false);
 
@@ -86,5 +98,6 @@ private:
 	ClientContext &context;
 	Optimizer &optimizer;
 	optional_ptr<column_binding_map_t<unique_ptr<BaseStatistics>>> stats;
+	bool any_late_materialization = false;
 };
 } // namespace duckdb

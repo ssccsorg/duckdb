@@ -11,7 +11,8 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_recursive_cte.hpp"
 #include "duckdb/planner/expression_binder.hpp"
-#include "duckdb/function/aggregate/distributive_function_utils.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/execution/aggregate_hashtable.hpp"
 #include "duckdb/execution/perfect_aggregate_hashtable.hpp"
@@ -24,21 +25,26 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 	// Create the working_table that the PhysicalRecursiveCTE will use for evaluation.
 	const auto &working_types = !op.key_targets.empty() && !op.union_all ? op.types : op.internal_types;
 	auto working_table = make_shared_ptr<ColumnDataCollection>(context, working_types);
+	if (op.key_targets.empty()) {
+		// rows carried or grown across iterations reference their large list children instead of copying them
+		working_table->EnableSharedListChildren();
+	}
 
 	// Add the ColumnDataCollection to the context of this PhysicalPlanGenerator
 	recursive_cte_tables[op.table_index] = working_table;
 
-	auto &left = CreatePlan(*op.children[0]);
+	auto &left = CreatePlanRecursive(*op.children[0]);
 
 	// If the logical operator has no key targets, then we create a normal recursive CTE operator.
 	if (op.key_targets.empty()) {
 		auto recurring_table = make_shared_ptr<ColumnDataCollection>(context, op.types);
 		recurring_cte_tables[op.table_index] = recurring_table;
 		planning_recursive_cte_depth++;
-		auto &right = CreatePlan(*op.children[1]);
+		auto &right = CreatePlanRecursive(*op.children[1]);
 		planning_recursive_cte_depth--;
-		auto &cte = Make<PhysicalRecursiveCTE>(op.ctename, op.table_index, op.types, op.union_all, left, right,
-		                                       op.estimated_cardinality);
+		auto &cte = Make<PhysicalRecursiveCTE>(op.ctename, op.table_index, op.types,
+		                                       op.union_all ? RecursiveCTEMode::UNION_ALL : RecursiveCTEMode::UNION,
+		                                       left, right, op.estimated_cardinality);
 		auto &cast_cte = cte.Cast<PhysicalRecursiveCTE>();
 		cast_cte.ref_recurring = op.ref_recurring;
 		cast_cte.recurring_table = recurring_table;
@@ -52,6 +58,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 	vector<idx_t> distinct_idx, payload_idx;
 	vector<unique_ptr<Expression>> payload_aggregates;
 	vector<unique_ptr<Expression>> payload_comparisons;
+	vector<unique_ptr<Expression>> payload_distinct_from;
 
 	// create a group for each target, these are the columns that should be grouped
 	unordered_map<idx_t, idx_t> group_by_references;
@@ -105,7 +112,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 		vector<unique_ptr<Expression>> children;
 		children.push_back(make_uniq<BoundReferenceExpression>(distinct_types[key_idx], distinct_idx[key_idx]));
 		auto representative = function_binder.BindAggregateFunction(
-		    FirstFunctionGetter::GetFunction(distinct_types[key_idx]), std::move(children));
+		    GetBuiltinAggregateFunction(context, FirstFun::Name, {distinct_types[key_idx]}), std::move(children));
 		key_representative_indices[key_idx] = payload_aggregates.size();
 		aggregate_types.push_back(representative->GetReturnType());
 		payload_aggregates.push_back(std::move(representative));
@@ -113,14 +120,23 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 	if (!has_key_normalizers) {
 		key_normalizers.clear();
 	}
+	for (idx_t i = 0; i < payload_types.size(); i++) {
+		payload_distinct_from.push_back(
+		    BoundComparisonExpression::CreateOnColumns(context, ExpressionType::COMPARE_DISTINCT_FROM, payload_types[i],
+		                                               i, payload_types[i], payload_types.size() + i));
+	}
 	if (!op.union_all) {
 		for (idx_t i = 0; i < payload_types.size(); i++) {
 			unique_ptr<Expression> previous = make_uniq<BoundReferenceExpression>(payload_types[i], i);
 			unique_ptr<Expression> current =
 			    make_uniq<BoundReferenceExpression>(payload_types[i], payload_types.size() + i);
 			const auto normalize_previous = ExpressionBinder::PushCollation(context, previous, payload_types[i]);
+#ifdef D_ASSERT_IS_ENABLED
 			const auto normalize_current = ExpressionBinder::PushCollation(context, current, payload_types[i]);
 			D_ASSERT(normalize_previous == normalize_current);
+#else
+			ExpressionBinder::PushCollation(context, current, payload_types[i]);
+#endif
 			if (normalize_previous) {
 				payload_comparisons.push_back(BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_DISTINCT_FROM, std::move(previous), std::move(current)));
@@ -144,14 +160,15 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 	}
 
 	planning_recursive_cte_depth++;
-	auto &right = CreatePlan(*op.children[1]);
+	auto &right = CreatePlanRecursive(*op.children[1]);
 	planning_recursive_cte_depth--;
-	auto &cte = Make<PhysicalRecursiveCTE>(op.ctename, op.table_index, op.types, op.union_all, left, right,
-	                                       op.estimated_cardinality);
+	auto &cte = Make<PhysicalRecursiveCTE>(op.ctename, op.table_index, op.types,
+	                                       op.union_all ? RecursiveCTEMode::KEY_UNION_ALL : RecursiveCTEMode::KEY_UNION,
+	                                       left, right, op.estimated_cardinality);
 	auto &cast_cte = cte.Cast<PhysicalRecursiveCTE>();
-	cast_cte.using_key = true;
 	cast_cte.payload_aggregates = std::move(payload_aggregates);
 	cast_cte.payload_comparisons = std::move(payload_comparisons);
+	cast_cte.payload_distinct_from = std::move(payload_distinct_from);
 	cast_cte.key_normalizers = std::move(key_normalizers);
 	cast_cte.key_representative_indices = std::move(key_representative_indices);
 	cast_cte.distinct_idx = distinct_idx;
@@ -161,6 +178,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE &op) {
 	cast_cte.payload_types = payload_types;
 	cast_cte.aggregate_types = std::move(aggregate_types);
 	cast_cte.internal_types = op.internal_types;
+	cast_cte.keyed = RecursiveCTEKeyedProperties::Derive(cast_cte);
 	cast_cte.ref_recurring = op.ref_recurring;
 	cast_cte.working_table = working_table;
 	cast_cte.recurring_table = recurring_table;

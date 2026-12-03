@@ -8,7 +8,7 @@ SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
 # test some expressions which have side effects can not push down
 
 statement ok
-PRAGMA explain_output = OPTIMIZED_ONLY;
+SET explain_output = 'OPTIMIZED_ONLY';
 
 query II
 explain select rnd from (select random()) as t(rnd) where rnd < 0.5;
@@ -75,3 +75,20 @@ GROUP BY result;
 False
 
 endloop
+
+statement ok
+create sequence s1 start 1;
+
+query II
+explain select nextval('s1') as g, count(*) as c from range(3) group by 1 having g > 1;
+----
+logical_opt	<REGEX>:.*g > 1.*
+
+statement ok
+create table volatile_group as select nextval('s1') as g, count(*) as c from range(3) group by 1 having g > 1;
+
+query II
+select * from volatile_group order by g;
+----
+2	1
+3	1

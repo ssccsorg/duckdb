@@ -1,19 +1,27 @@
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/local_file_system.hpp"
 
 #include "duckdb/common/checksum.hpp"
+#include "duckdb/common/enums/file_sync_mode.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/memory_mapped_file.hpp"
+#include "duckdb/common/operator/add.hpp"
+#include "duckdb/common/process_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/thread.hpp"
 #include "duckdb/common/windows.hpp"
 #include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 
+#include <algorithm>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <sys/stat.h>
@@ -41,56 +49,38 @@ extern "C" WINBASEAPI BOOL QueryFullProcessImageNameW(HANDLE, DWORD, LPWSTR, PDW
 #undef FILE_CREATE // woo mingw
 #endif
 
-// includes for giving a better error message on lock conflicts
-#if defined(__linux__) || defined(__APPLE__)
-#include <pwd.h>
-#endif
-
 #if defined(__linux__)
 // See https://man7.org/linux/man-pages/man2/fallocate.2.html
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* See feature_test_macros(7) */
 #endif
 #include <fcntl.h>
-#include <libgen.h>
-// See e.g.:
-// https://opensource.apple.com/source/CarbonHeaders/CarbonHeaders-18.1/TargetConditionals.h.auto.html
-#elif defined(__APPLE__)
-#include <TargetConditionals.h>
-#if not(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE == 1)
-#include <libproc.h>
-#endif
 #elif defined(_WIN32)
+// for giving a better error message on lock conflicts
 #include <restartmanager.h>
 #endif
 
 namespace duckdb {
 
 #ifndef _WIN32
-bool LocalFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
+bool LocalFileSystem::FileExists(Context &context, const string &filename) {
 	if (!filename.empty()) {
-		auto normalized_file = ExpandPath(filename, opener);
-		if (access(normalized_file.c_str(), 0) == 0) {
-			struct stat status;
-			stat(normalized_file.c_str(), &status);
-			if (S_ISREG(status.st_mode)) {
-				return true;
-			}
+		auto normalized_file = FileSystem::ExpandPath(context, filename);
+		struct stat status;
+		if (stat(normalized_file.c_str(), &status) == 0 && S_ISREG(status.st_mode)) {
+			return true;
 		}
 	}
 	// if any condition fails
 	return false;
 }
 
-bool LocalFileSystem::IsPipe(const string &filename, optional_ptr<FileOpener> opener) {
+bool LocalFileSystem::IsPipe(Context &context, const string &filename) {
 	if (!filename.empty()) {
-		auto normalized_file = ExpandPath(filename, opener);
-		if (access(normalized_file.c_str(), 0) == 0) {
-			struct stat status;
-			stat(normalized_file.c_str(), &status);
-			if (S_ISFIFO(status.st_mode)) {
-				return true;
-			}
+		auto normalized_file = FileSystem::ExpandPath(context, filename);
+		struct stat status;
+		if (stat(normalized_file.c_str(), &status) == 0 && (S_ISFIFO(status.st_mode) || S_ISCHR(status.st_mode))) {
+			return true;
 		}
 	}
 	// if any condition fails
@@ -136,9 +126,7 @@ static std::wstring ConvertPathToNormalizedAbsolute(const std::wstring &path) {
 	return std::wstring(buf.data(), written);
 }
 
-static std::wstring NormalizePathAndConvertToUnicode(FileSystem &fs, const string &path,
-                                                     optional_ptr<FileOpener> opener) {
-	string normalized_path = fs.ExpandPath(path, opener);
+static std::wstring NormalizeExpandedPathToUnicode(const string &normalized_path) {
 	std::wstring unicode_path = ConvertPathToUnicode(normalized_path);
 
 	// We need to get absolute path to check the length. Normalizing it (removing "." and "..",
@@ -158,33 +146,42 @@ static std::wstring NormalizePathAndConvertToUnicode(FileSystem &fs, const strin
 	}
 
 	if (abs_path.find(L"\\\\") == 0) {
-		return WINDOWS_UNC_LONG_PATH_PREFIX + abs_path;
+		// Extended UNC paths use "\\?\UNC\server\share", so remove the original leading "\\".
+		// See https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#namespaces
+		return WINDOWS_UNC_LONG_PATH_PREFIX + abs_path.substr(2);
 	}
 
 	return WINDOWS_LOCAL_LONG_PATH_PREFIX + abs_path;
 }
 
-bool LocalFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, opener);
+static std::wstring NormalizePathAndConvertToUnicode(BaseFileSystem &fs, const string &path, Context &context) {
+	return NormalizeExpandedPathToUnicode(FileSystem::ExpandPath(context, path));
+}
+
+//! Removes a file whose path is already expanded (no Context needed): used when aborting a write
+static void RemoveExpandedFile(const string &expanded_path) {
+	auto unicode_path = NormalizeExpandedPathToUnicode(expanded_path);
+	if (!DeleteFileW(unicode_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+		auto error = LocalFileSystem::GetLastErrorAsString();
+		throw IOException("Failed to delete file \"%s\": %s", expanded_path, error);
+	}
+}
+
+bool LocalFileSystem::FileExists(Context &context, const string &filename) {
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, context);
 	const wchar_t *wpath = unicode_path.c_str();
-	if (_waccess(wpath, 0) == 0) {
-		struct _stati64 status; // typos:ignore
-		_wstati64(wpath, &status);
-		if (status.st_mode & S_IFREG) {
-			return true;
-		}
+	struct _stati64 status; // typos:ignore
+	if (_wstati64(wpath, &status) == 0 && (status.st_mode & S_IFREG)) {
+		return true;
 	}
 	return false;
 }
-bool LocalFileSystem::IsPipe(const string &filename, optional_ptr<FileOpener> opener) {
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, opener);
+bool LocalFileSystem::IsPipe(Context &context, const string &filename) {
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, context);
 	const wchar_t *wpath = unicode_path.c_str();
-	if (_waccess(wpath, 0) == 0) {
-		struct _stati64 status; // typos:ignore
-		_wstati64(wpath, &status);
-		if (status.st_mode & _S_IFCHR) {
-			return true;
-		}
+	struct _stati64 status; // typos:ignore
+	if (_wstati64(wpath, &status) == 0 && (status.st_mode & _S_IFCHR)) {
+		return true;
 	}
 	return false;
 }
@@ -201,10 +198,39 @@ bool LocalFileSystem::IsPipe(const string &filename, optional_ptr<FileOpener> op
 #define O_DIRECT 0
 #endif
 
+static idx_t GetLocalFileSystemDelay(optional_ptr<DatabaseInstance> db) {
+	if (!db) {
+		return 0;
+	}
+	return Settings::Get<DebugLocalFileSystemDelayMsSetting>(*db);
+}
+
+static void ApplyLocalFileSystemDelay(optional_ptr<DatabaseInstance> db) {
+#ifndef DUCKDB_NO_THREADS
+	auto delay_ms = GetLocalFileSystemDelay(db);
+	if (delay_ms > 0) {
+		ThreadUtil::SleepMs(delay_ms);
+	}
+#endif
+}
+
+static void ApplyLocalFileSystemDelay(Context &context) {
+	ApplyLocalFileSystemDelay(&context.GetDatabase());
+}
+
+//! Removes a file whose path is already expanded (no Context needed): used when aborting a write
+static void RemoveExpandedFile(const string &expanded_path) {
+	if (std::remove(expanded_path.c_str()) != 0 && errno != ENOENT) {
+		throw IOException({{"errno", std::to_string(errno)}}, "Could not remove file \"%s\": %s", expanded_path,
+		                  strerror(errno));
+	}
+}
+
 struct UnixFileHandle : public FileHandle {
 public:
-	UnixFileHandle(FileSystem &file_system, string path, int fd, FileOpenFlags flags, optional_ptr<DatabaseInstance> db)
-	    : FileHandle(file_system, std::move(path), std::move(flags)), fd(fd), db(db) {
+	UnixFileHandle(BaseFileSystem &file_system, string path, int fd, FileOpenFlags flags,
+	               optional_ptr<DatabaseInstance> db)
+	    : FileHandle(file_system, std::move(path), flags), fd(fd), db(db) {
 	}
 	~UnixFileHandle() override {
 		UnixFileHandle::Close();
@@ -236,7 +262,16 @@ static void CloseFileAndAppendError(int fd, string &extended_error) {
 static FileMetadata StatsFromStruct(struct stat s) {
 	FileMetadata file_metadata;
 	file_metadata.file_size = s.st_size;
-	file_metadata.last_modification_time = Timestamp::FromEpochSeconds(s.st_mtime);
+#ifdef __APPLE__
+	const auto &modification_time = s.st_mtimespec;
+#else
+	const auto &modification_time = s.st_mtim;
+#endif
+	// with the fraction of a second, so that a file rewritten within the same second gets another version tag
+	const auto modification_seconds = Timestamp::FromEpochSeconds(static_cast<int64_t>(modification_time.tv_sec));
+	file_metadata.last_modification_time =
+	    Timestamp::FromEpochMicroSeconds(AddOperatorOverflowCheck::Operation<int64_t, int64_t, int64_t>(
+	        modification_seconds.value, static_cast<int64_t>(modification_time.tv_nsec) / Interval::NANOS_PER_MICRO));
 	file_metadata.device_id = static_cast<idx_t>(s.st_dev);
 	file_metadata.file_id = static_cast<idx_t>(s.st_ino);
 
@@ -279,96 +314,9 @@ static FileMetadata StatsInternal(int fd, const string &path) {
 	return StatsFromStruct(s);
 }
 
-#if __APPLE__ && !TARGET_OS_IPHONE
-
-static string AdditionalProcessInfo(FileSystem &fs, pid_t pid) {
-	if (pid == getpid()) {
-		return "Lock is already held in current process, likely another DuckDB instance";
-	}
-
-	string process_name, process_owner;
-	// macOS >= 10.7 has PROC_PIDT_SHORTBSDINFO
-#ifdef PROC_PIDT_SHORTBSDINFO
-	// try to find out more about the process holding the lock
-	struct proc_bsdshortinfo proc;
-	if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &proc, PROC_PIDT_SHORTBSDINFO_SIZE) ==
-	    PROC_PIDT_SHORTBSDINFO_SIZE) {
-		process_name = proc.pbsi_comm; // only a short version however, let's take it in case proc_pidpath() below fails
-		// try to get actual name of conflicting process owner
-		auto pw = getpwuid(proc.pbsi_uid);
-		if (pw) {
-			process_owner = pw->pw_name;
-		}
-	}
-#else
-	return string();
-#endif
-	// try to get a better process name (full path)
-	char full_exec_path[PROC_PIDPATHINFO_MAXSIZE];
-	if (proc_pidpath(pid, full_exec_path, PROC_PIDPATHINFO_MAXSIZE) > 0) {
-		// somehow could not get the path, lets use some sensible fallback
-		process_name = full_exec_path;
-	}
-	return StringUtil::Format("Conflicting lock is held in %s%s",
-	                          !process_name.empty() ? StringUtil::Format("%s (PID %d)", process_name, pid)
-	                                                : StringUtil::Format("PID %d", pid),
-	                          !process_owner.empty() ? StringUtil::Format(" by user %s", process_owner) : "");
-}
-
-#elif __linux__
-
-static string AdditionalProcessInfo(FileSystem &fs, pid_t pid) {
-	if (pid == getpid()) {
-		return "Lock is already held in current process, likely another DuckDB instance";
-	}
-	string process_name, process_owner;
-
-	try {
-		auto cmdline_file = fs.OpenFile(StringUtil::Format("/proc/%d/cmdline", pid), FileFlags::FILE_FLAGS_READ);
-		auto cmdline = cmdline_file->ReadLine(QueryContext());
-		process_name = basename(const_cast<char *>(cmdline.c_str())); // NOLINT: old C API does not take const
-	} catch (std::exception &) {
-		// ignore
-	}
-
-	// we would like to provide a full path to the executable if possible but we might not have rights
-	{
-		char exe_target[PATH_MAX];
-		memset(exe_target, '\0', PATH_MAX);
-		auto proc_exe_link = StringUtil::Format("/proc/%d/exe", pid);
-		auto readlink_n = readlink(proc_exe_link.c_str(), exe_target, PATH_MAX);
-		if (readlink_n > 0) {
-			process_name = exe_target;
-		}
-	}
-
-	// try to find out who created that process
-	try {
-		auto loginuid_file = fs.OpenFile(StringUtil::Format("/proc/%d/loginuid", pid), FileFlags::FILE_FLAGS_READ);
-		auto uid = std::stoi(loginuid_file->ReadLine(QueryContext()));
-		auto pw = getpwuid(uid);
-		if (pw) {
-			process_owner = pw->pw_name;
-		}
-	} catch (std::exception &) {
-		// ignore
-	}
-
-	return StringUtil::Format("Conflicting lock is held in %s%s",
-	                          !process_name.empty() ? StringUtil::Format("%s (PID %d)", process_name, pid)
-	                                                : StringUtil::Format("PID %d", pid),
-	                          !process_owner.empty() ? StringUtil::Format(" by user %s", process_owner) : "");
-}
-
-#else
-static string AdditionalProcessInfo(FileSystem &fs, pid_t pid) {
-	return "";
-}
-#endif
-
 // Apply a fcntl advisory lock per flags.Lock(); throws (and closes fd) on failure. Shared
 // by OpenFile and MemoryMapFile.
-static void TryAcquireFileLock(FileSystem &fs, int fd, const string &path, FileOpenFlags flags) {
+static void TryAcquireFileLock(BaseFileSystem &fs, int fd, const string &path, FileOpenFlags flags) {
 	if (flags.Lock() == FileLockType::NO_LOCK) {
 		return;
 	}
@@ -405,8 +353,13 @@ static void TryAcquireFileLock(FileSystem &fs, int fd, const string &path, FileO
 		rc = fcntl(fd, F_GETLK, &fl);
 		if (rc == -1) {
 			extended_error = strerror(errno);
+		} else if (fl.l_pid == ProcessUtil::CurrentProcessId()) {
+			extended_error = "Lock is already held in current process, likely another DuckDB instance";
 		} else {
-			extended_error = AdditionalProcessInfo(fs, fl.l_pid);
+			auto process = ProcessUtil::GetProcessDescription(fl.l_pid);
+			if (!process.empty()) {
+				extended_error = "Conflicting lock is held in " + process;
+			}
 		}
 		if (flags.Lock() == FileLockType::WRITE_LOCK) {
 			// could we get a read lock?
@@ -424,8 +377,8 @@ static void TryAcquireFileLock(FileSystem &fs, int fd, const string &path, FileO
 	                  extended_error);
 }
 
-bool LocalFileSystem::IsPrivateFile(const string &path_p, FileOpener *opener) {
-	auto path = FileSystem::ExpandPath(path_p, opener);
+bool LocalFileSystem::IsPrivateFile(const string &path_p) {
+	auto path = FileSystem::ExpandPathWithHome(path_p, FileSystem::GetDefaultHomeDirectory());
 
 	struct stat st;
 
@@ -443,9 +396,8 @@ bool LocalFileSystem::IsPrivateFile(const string &path_p, FileOpener *opener) {
 	return true;
 }
 
-unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenFlags flags,
-                                                 optional_ptr<FileOpener> opener) {
-	auto path = ExpandPath(path_p, opener);
+unique_ptr<FileHandle> LocalFileSystem::OpenFile(Context &context, const string &path_p, FileOpenFlags flags) {
+	auto path = FileSystem::ExpandPath(context, path_p);
 	if (flags.Compression() != FileCompressionType::UNCOMPRESSED) {
 		throw NotImplementedException("Unsupported compression type for default file system");
 	}
@@ -468,10 +420,8 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 		// need Read or Write
 		D_ASSERT(flags.OpenForWriting());
 		open_flags |= O_CLOEXEC;
-		if (flags.CreateFileIfNotExists()) {
+		if (flags.CreateFileIfNotExists() || flags.OverwriteExistingFile()) {
 			open_flags |= O_CREAT;
-		} else if (flags.OverwriteExistingFile()) {
-			open_flags |= O_CREAT | O_TRUNC;
 		}
 		if (flags.OpenForAppending()) {
 			open_flags |= O_APPEND;
@@ -502,6 +452,7 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 	}
 
 	// Open the file
+	ApplyLocalFileSystemDelay(context);
 	int fd = open(path.c_str(), open_flags, filesec);
 
 	if (fd == -1) {
@@ -530,11 +481,12 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 
 	TryAcquireFileLock(*this, fd, path, flags);
 
-	auto file_handle = make_uniq<UnixFileHandle>(*this, path, fd, flags, FileOpener::TryGetDatabase(opener));
-	if (opener) {
-		file_handle->TryAddLogger(*opener);
-		DUCKDB_LOG_FILE_SYSTEM_OPEN((*file_handle));
+	auto file_handle = make_uniq<UnixFileHandle>(*this, path, fd, flags, &context.GetDatabase());
+	if (flags.OverwriteExistingFile() && StatsInternal(fd, path).file_type == FileType::FILE_TYPE_REGULAR) {
+		Truncate(*file_handle, 0);
 	}
+	file_handle->TryAddLogger(context);
+	DUCKDB_LOG_FILE_SYSTEM_OPEN((*file_handle));
 	return std::move(file_handle);
 }
 
@@ -560,11 +512,14 @@ idx_t LocalFileSystem::GetFilePointer(FileHandle &handle) {
 void LocalFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	auto bytes_to_read = nr_bytes;
 	auto &unix_handle = handle.Cast<UnixFileHandle>();
+	ApplyLocalFileSystemDelay(unix_handle.db);
 	int fd = unix_handle.fd;
 	auto read_buffer = char_ptr_cast(buffer);
 	while (nr_bytes > 0) {
+		// macOS rejects a single read above INT_MAX bytes with EINVAL and Linux silently caps it, so read in chunks
+		auto chunk = MinValue<int64_t>(nr_bytes, int64_t(1) << 30);
 		int64_t bytes_read =
-		    pread(fd, read_buffer, UnsafeNumericCast<size_t>(nr_bytes), UnsafeNumericCast<off_t>(location));
+		    pread(fd, read_buffer, UnsafeNumericCast<size_t>(chunk), UnsafeNumericCast<off_t>(location));
 		if (bytes_read == -1) {
 			throw IOException({{"errno", std::to_string(errno)}}, "Could not read from file \"%s\": %s", handle.path,
 			                  strerror(errno));
@@ -584,6 +539,7 @@ void LocalFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes, i
 
 int64_t LocalFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes) {
 	auto &unix_handle = handle.Cast<UnixFileHandle>();
+	ApplyLocalFileSystemDelay(unix_handle.db);
 	int fd = unix_handle.fd;
 	int64_t bytes_read = read(fd, buffer, UnsafeNumericCast<size_t>(nr_bytes));
 	if (bytes_read == -1) {
@@ -599,6 +555,7 @@ int64_t LocalFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes
 
 void LocalFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
 	auto &unix_handle = handle.Cast<UnixFileHandle>();
+	ApplyLocalFileSystemDelay(unix_handle.db);
 	int fd = unix_handle.fd;
 	auto write_buffer = char_ptr_cast(buffer);
 
@@ -608,7 +565,7 @@ void LocalFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, 
 	while (bytes_to_write > 0) {
 		int64_t bytes_written = pwrite(fd, write_buffer, UnsafeNumericCast<size_t>(bytes_to_write),
 		                               UnsafeNumericCast<off_t>(current_location));
-		if (bytes_written < 0) {
+		if (bytes_written < 0 || bytes_written > bytes_to_write) {
 			throw IOException({{"errno", std::to_string(errno)}}, "Could not write file \"%s\": %s", handle.path,
 			                  strerror(errno));
 		}
@@ -627,6 +584,7 @@ void LocalFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes, 
 
 int64_t LocalFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes) {
 	auto &unix_handle = handle.Cast<UnixFileHandle>();
+	ApplyLocalFileSystemDelay(unix_handle.db);
 	int fd = unix_handle.fd;
 
 	auto bytes_to_write = nr_bytes;
@@ -634,7 +592,7 @@ int64_t LocalFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_byte
 		auto bytes_to_write_this_call =
 		    MinValue<idx_t>(idx_t(NumericLimits<int32_t>::Maximum()), idx_t(bytes_to_write));
 		int64_t current_bytes_written = write(fd, buffer, bytes_to_write_this_call);
-		if (current_bytes_written <= 0) {
+		if (current_bytes_written <= 0 || idx_t(current_bytes_written) > bytes_to_write_this_call) {
 			throw IOException({{"errno", std::to_string(errno)}}, "Could not write file \"%s\": %s", handle.path,
 			                  strerror(errno));
 		}
@@ -687,6 +645,27 @@ FileType LocalFileSystem::GetFileType(FileHandle &handle) {
 FileMetadata LocalFileSystem::Stats(FileHandle &handle) {
 	int fd = handle.Cast<UnixFileHandle>().fd;
 	auto file_metadata = StatsInternal(fd, handle.GetPath());
+	file_metadata.version_tag = VersionTagFromMetadata(file_metadata);
+	return file_metadata;
+}
+
+optional<FileMetadata> LocalFileSystem::GetStatsIfExists(Context &context, const OpenFileInfo &file) {
+	const auto &path_p = file.path;
+	if (path_p.empty()) {
+		return nullopt;
+	}
+	auto path = FileSystem::ExpandPath(context, path_p);
+	struct stat status;
+	if (stat(path.c_str(), &status) != 0) {
+		auto retained_errno = errno;
+		if (retained_errno == ENOENT || retained_errno == ENOTDIR) {
+			return nullopt;
+		}
+		throw IOException({{"errno", std::to_string(retained_errno)}}, "Failed to get stats for path \"%s\": %s",
+		                  path_p, strerror(retained_errno));
+	}
+	auto file_metadata = StatsFromStruct(status);
+	file_metadata.version_tag = VersionTagFromMetadata(file_metadata);
 	return file_metadata;
 }
 
@@ -698,35 +677,50 @@ void LocalFileSystem::Truncate(FileHandle &handle, int64_t new_size) {
 	}
 }
 
-bool LocalFileSystem::DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) {
+bool LocalFileSystem::DirectoryExists(Context &context, const string &directory) {
+	ApplyLocalFileSystemDelay(context);
+
 	if (!directory.empty()) {
-		auto normalized_dir = ExpandPath(directory, opener);
-		if (access(normalized_dir.c_str(), 0) == 0) {
-			struct stat status;
-			stat(normalized_dir.c_str(), &status);
-			if (S_ISDIR(status.st_mode)) {
-				return true;
-			}
+		auto normalized_dir = FileSystem::ExpandPath(context, directory);
+		struct stat status;
+		if (stat(normalized_dir.c_str(), &status) == 0 && S_ISDIR(status.st_mode)) {
+			return true;
 		}
 	}
 	// if any condition fails
 	return false;
 }
 
-void LocalFileSystem::CreateDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	struct stat st;
+void LocalFileSystem::CreateDirectory(Context &context, const string &directory) {
+	CreateDirectoryExtended(context, directory, {CreateDirectoryMode::SINGLE});
+}
 
-	auto normalized_dir = ExpandPath(directory, opener);
-	if (stat(normalized_dir.c_str(), &st) != 0) {
-		/* Directory does not exist. EEXIST for race condition */
-		if (mkdir(normalized_dir.c_str(), 0755) != 0 && errno != EEXIST) {
-			throw IOException({{"errno", std::to_string(errno)}}, "Failed to create directory \"%s\": %s", directory,
-			                  strerror(errno));
-		}
-	} else if (!S_ISDIR(st.st_mode)) {
-		throw IOException({{"errno", std::to_string(errno)}},
-		                  "Failed to create directory \"%s\": path exists but is not a directory!", directory);
+void LocalFileSystem::CreateDirectoriesRecursive(Context &context, const string &path) {
+	CreateDirectoryExtended(context, path, {CreateDirectoryMode::RECURSIVE});
+}
+
+bool LocalFileSystem::CreateDirectoryExtended(Context &context, const string &directory,
+                                              const CreateDirectoryOptions &options) {
+	if (options.mode == CreateDirectoryMode::RECURSIVE) {
+		return BaseFileSystem::CreateDirectoryExtended(context, directory, options);
 	}
+	if (options.mode != CreateDirectoryMode::SINGLE) {
+		throw InternalException("Unknown CreateDirectoryMode");
+	}
+	ApplyLocalFileSystemDelay(context);
+	auto normalized_dir = FileSystem::ExpandPath(context, directory);
+	if (mkdir(normalized_dir.c_str(), 0755) == 0) {
+		return true;
+	}
+	auto error = errno;
+	if (error == EEXIST) {
+		struct stat st;
+		if (stat(normalized_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+			return false;
+		}
+	}
+	throw IOException({{"errno", std::to_string(error)}}, "Failed to create directory \"%s\": %s", directory,
+	                  strerror(error));
 }
 
 int RemoveDirectoryRecursive(const char *path) {
@@ -769,23 +763,41 @@ int RemoveDirectoryRecursive(const char *path) {
 	return r;
 }
 
-void LocalFileSystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	auto normalized_dir = ExpandPath(directory, opener);
-	RemoveDirectoryRecursive(normalized_dir.c_str());
+void LocalFileSystem::RemoveDirectory(Context &context, const string &directory) {
+	RemoveDirectoryExtended(context, directory, {RemoveDirectoryMode::RECURSIVE});
 }
 
-void LocalFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
-	auto normalized_file = ExpandPath(filename, opener);
+bool LocalFileSystem::RemoveDirectoryExtended(Context &context, const string &directory,
+                                              const RemoveDirectoryOptions &options) {
+	if (options.mode == RemoveDirectoryMode::RECURSIVE) {
+		auto normalized_dir = FileSystem::ExpandPath(context, directory);
+		return RemoveDirectoryRecursive(normalized_dir.c_str()) == 0;
+	}
+	if (options.mode != RemoveDirectoryMode::SINGLE) {
+		throw InternalException("Unknown RemoveDirectoryMode");
+	}
+	auto normalized_dir = FileSystem::ExpandPath(context, directory);
+	if (rmdir(normalized_dir.c_str()) == 0) {
+		return true;
+	}
+	if (errno == ENOENT || errno == ENOTEMPTY || errno == EEXIST) {
+		return false;
+	}
+	throw IOException({{"errno", std::to_string(errno)}}, "Failed to remove empty directory \"%s\": %s", directory,
+	                  strerror(errno));
+}
+
+void LocalFileSystem::RemoveFile(Context &context, const string &filename) {
+	auto normalized_file = FileSystem::ExpandPath(context, filename);
 	if (std::remove(normalized_file.c_str()) != 0) {
 		throw IOException({{"errno", std::to_string(errno)}}, "Could not remove file \"%s\": %s", filename,
 		                  strerror(errno));
 	}
 }
 
-bool LocalFileSystem::ListFilesExtended(const string &directory,
-                                        const std::function<void(OpenFileInfo &info)> &callback,
-                                        optional_ptr<FileOpener> opener) {
-	auto normalized_dir = ExpandPath(directory, opener);
+bool LocalFileSystem::ListFilesExtended(Context &context, const string &directory,
+                                        const std::function<void(OpenFileInfo &info)> &callback) {
+	auto normalized_dir = FileSystem::ExpandPath(context, directory);
 	auto dir = opendir(normalized_dir.c_str());
 	if (!dir) {
 		return false;
@@ -831,21 +843,26 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 }
 
 void LocalFileSystem::FileSync(FileHandle &handle) {
-	int fd = handle.Cast<UnixFileHandle>().fd;
-
-#if HAVE_FULLFSYNC
-	// On macOS and iOS, fsync() doesn't guarantee durability past power failures. fcntl(F_FULLFSYNC) is required for
-	// that purpose. Some filesystems don't support fcntl(F_FULLFSYNC), and require a fallback to fsync().
-	if (::fcntl(fd, F_FULLFSYNC) == 0) {
+	auto &unix_handle = handle.Cast<UnixFileHandle>();
+	auto fsync_mode = unix_handle.db ? Settings::Get<FsyncModeSetting>(*unix_handle.db) : FileSyncMode::STANDARD;
+	if (fsync_mode == FileSyncMode::NONE) {
 		return;
 	}
-#endif // HAVE_FULLFSYNC
+	int fd = unix_handle.fd;
 
-#if HAVE_FDATASYNC
+#ifdef F_FULLFSYNC
+	// On macOS and iOS, fsync() doesn't guarantee durability past power failures. fcntl(F_FULLFSYNC) is required for
+	// that purpose. Some filesystems don't support fcntl(F_FULLFSYNC), and require a fallback to fsync().
+	if (fsync_mode == FileSyncMode::FULL && ::fcntl(fd, F_FULLFSYNC) == 0) {
+		return;
+	}
+#endif // F_FULLFSYNC
+
+#ifdef DUCKDB_HAVE_FDATASYNC
 	bool sync_success = ::fdatasync(fd) == 0;
 #else
 	bool sync_success = ::fsync(fd) == 0;
-#endif // HAVE_FDATASYNC
+#endif // DUCKDB_HAVE_FDATASYNC
 
 	if (sync_success) {
 		return;
@@ -861,9 +878,9 @@ void LocalFileSystem::FileSync(FileHandle &handle) {
 	throw IOException("Could not fsync file \"%s\": %s", handle.GetPath(), strerror(errno));
 }
 
-void LocalFileSystem::MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener) {
-	auto normalized_source = ExpandPath(source, opener);
-	auto normalized_target = ExpandPath(target, opener);
+void LocalFileSystem::MoveFile(Context &context, const string &source, const string &target) {
+	auto normalized_source = FileSystem::ExpandPath(context, source);
+	auto normalized_target = FileSystem::ExpandPath(context, target);
 	//! FIXME: rename does not guarantee atomicity or overwriting target file if it exists
 	if (rename(normalized_source.c_str(), normalized_target.c_str()) != 0) {
 		throw IOException({{"errno", to_string(errno)}}, "Could not rename file \"%s\" to \"%s\": %s", source, target,
@@ -877,11 +894,53 @@ std::string LocalFileSystem::GetLastErrorAsString() {
 
 bool LocalFileSystem::TryCanonicalizeExistingPath(string &input) {
 	char resolved[PATH_MAX];
-	if (!realpath(input.c_str(), resolved)) {
-		return false;
+	if (realpath(input.c_str(), resolved)) {
+		input = resolved;
+		return true;
 	}
-	input = resolved;
-	return true;
+	// the path might be a dangling symlink - follow the chain and canonicalize the parent of the final target
+	static constexpr idx_t MAX_SYMLINK_DEPTH = 40;
+	string current = input;
+	for (idx_t depth = 0; depth < MAX_SYMLINK_DEPTH; depth++) {
+		char link_target[PATH_MAX];
+		auto link_length = readlink(current.c_str(), link_target, sizeof(link_target) - 1);
+		if (link_length < 0) {
+			return false;
+		}
+		string target(link_target, NumericCast<idx_t>(link_length));
+		auto sep = current.rfind('/');
+		if (target.empty() || sep == string::npos) {
+			return false;
+		}
+		if (target[0] != '/') {
+			target = current.substr(0, sep + 1) + target;
+		}
+		if (realpath(target.c_str(), resolved)) {
+			input = resolved;
+			return true;
+		}
+		auto target_sep = target.rfind('/');
+		if (target_sep == string::npos) {
+			return false;
+		}
+		struct stat target_stat;
+		if (lstat(target.c_str(), &target_stat) == 0 && S_ISLNK(target_stat.st_mode)) {
+			current = target;
+			continue;
+		}
+		// final target does not exist - canonicalize its parent directory
+		auto parent = target.substr(0, target_sep + 1);
+		if (!realpath(parent.c_str(), resolved)) {
+			return false;
+		}
+		string result = resolved;
+		if (result.empty() || result.back() != '/') {
+			result += '/';
+		}
+		input = result + target.substr(target_sep + 1);
+		return true;
+	}
+	return false;
 }
 
 bool LocalFileSystem::PathStartsWithDrive(const string &path) {
@@ -889,12 +948,12 @@ bool LocalFileSystem::PathStartsWithDrive(const string &path) {
 }
 
 bool LocalFileSystem::IsPathAbsolute(const string &path) {
-	return FileSystem::IsPathAbsolute(path);
+	return BaseFileSystem::IsPathAbsolute(path);
 }
 
-string LocalFileSystem::MakePathAbsolute(const string &path_p, optional_ptr<FileOpener> opener) {
-	auto parsed = Path::FromString(ExpandPath(path_p, opener));
-	return (parsed.IsAbsolute() ? parsed : Path::FromString(GetWorkingDirectory()).Join(parsed)).ToString();
+string LocalFileSystem::MakePathAbsolute(const string &path_p, const string &home_directory) {
+	auto parsed = Path::FromString(FileSystem::ExpandPathWithHome(path_p, home_directory));
+	return (parsed.IsAbsolute() ? parsed : Path::FromString(FileSystem::GetWorkingDirectory()).Join(parsed)).ToString();
 }
 
 //===----------------------------------------------------------------------===//
@@ -915,7 +974,7 @@ private:
 
 UnixMemoryMappedFile::UnixMemoryMappedFile(string path_p, FileOpenFlags flags_p, int fd_p, data_ptr_t data_p,
                                            idx_t size_p)
-    : MemoryMappedFile(std::move(path_p), std::move(flags_p), data_p, size_p), fd(fd_p) {
+    : MemoryMappedFile(std::move(path_p), flags_p, data_p, size_p), fd(fd_p) {
 }
 
 UnixMemoryMappedFile::~UnixMemoryMappedFile() {
@@ -959,10 +1018,9 @@ void UnixMemoryMappedFile::Close() {
 	}
 }
 
-unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(const OpenFileInfo &path_info, FileOpenFlags flags,
-                                                            const MMapOptions &options,
-                                                            optional_ptr<FileOpener> opener) {
-	auto path = ExpandPath(path_info.path, opener);
+unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(Context &context, const OpenFileInfo &path_info,
+                                                            FileOpenFlags flags, const MMapOptions &options) {
+	auto path = FileSystem::ExpandPath(context, path_info.path);
 	flags.Verify();
 
 	bool open_read = flags.OpenForReading();
@@ -1147,8 +1205,9 @@ static FileMetadata StatsFromDirInfo(const FILE_ID_BOTH_DIR_INFO &entry) {
 
 struct WindowsFileHandle : public FileHandle {
 public:
-	WindowsFileHandle(FileSystem &file_system, string path, HANDLE fd, FileOpenFlags flags)
-	    : FileHandle(file_system, path, flags), position(0), fd(fd) {
+	WindowsFileHandle(BaseFileSystem &file_system, string path, HANDLE fd, FileOpenFlags flags,
+	                  optional_ptr<DatabaseInstance> db)
+	    : FileHandle(file_system, path, flags), position(0), fd(fd), db(db) {
 	}
 	~WindowsFileHandle() override {
 		Close();
@@ -1156,6 +1215,7 @@ public:
 
 	idx_t position;
 	HANDLE fd;
+	optional_ptr<DatabaseInstance> db;
 
 public:
 	void Close() override {
@@ -1232,15 +1292,14 @@ static string AdditionalLockInfo(const std::wstring path) {
 	return "File is already open in " + conflict_string;
 }
 
-bool LocalFileSystem::IsPrivateFile(const string &path_p, FileOpener *opener) {
+bool LocalFileSystem::IsPrivateFile(const string &path_p) {
 	// TODO: detect if file is shared in windows
 	return true;
 }
 
-unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenFlags flags,
-                                                 optional_ptr<FileOpener> opener) {
-	auto path = FileSystem::ExpandPath(path_p, opener);
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, path, opener);
+unique_ptr<FileHandle> LocalFileSystem::OpenFile(Context &context, const string &path_p, FileOpenFlags flags) {
+	auto path = FileSystem::ExpandPath(context, path_p);
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, path, context);
 	if (flags.Compression() != FileCompressionType::UNCOMPRESSED) {
 		throw NotImplementedException("Unsupported compression type for default file system");
 	}
@@ -1280,7 +1339,9 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 	share_mode |= FILE_SHARE_DELETE;
 
 	if (open_write) {
-		if (flags.CreateFileIfNotExists()) {
+		if (flags.ExclusiveCreate()) {
+			creation_disposition = CREATE_NEW;
+		} else if (flags.CreateFileIfNotExists()) {
 			creation_disposition = OPEN_ALWAYS;
 		} else if (flags.OverwriteExistingFile()) {
 			creation_disposition = CREATE_ALWAYS;
@@ -1292,7 +1353,12 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 	HANDLE hFile = CreateFileW(unicode_path.c_str(), desired_access, share_mode, NULL, creation_disposition,
 	                           flags_and_attributes, NULL);
 	if (hFile == INVALID_HANDLE_VALUE) {
-		if (flags.ReturnNullIfNotExists() && GetLastError() == ERROR_FILE_NOT_FOUND) {
+		auto last_error = GetLastError();
+		if (flags.ReturnNullIfNotExists() && last_error == ERROR_FILE_NOT_FOUND) {
+			return nullptr;
+		}
+		// Match POSIX EEXIST handling for exclusive creation.
+		if (flags.ReturnNullIfExists() && (last_error == ERROR_FILE_EXISTS || last_error == ERROR_ALREADY_EXISTS)) {
 			return nullptr;
 		}
 		auto error = LocalFileSystem::GetLastErrorAsString();
@@ -1304,13 +1370,13 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(const string &path_p, FileOpenF
 		auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
 		throw IOException("Cannot open file \"%s\": %s%s", abs_path, error, extended_error);
 	}
-	auto handle = make_uniq<WindowsFileHandle>(*this, path.c_str(), hFile, flags);
+	auto handle = make_uniq<WindowsFileHandle>(*this, path.c_str(), hFile, flags, &context.GetDatabase());
 	if (flags.OpenForAppending()) {
 		auto file_size = GetFileSize(*handle);
 		SetFilePointer(*handle, file_size);
 	}
-	if (opener) {
-		handle->TryAddLogger(*opener);
+	{
+		handle->TryAddLogger(context);
 		DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
 	}
 	return std::move(handle);
@@ -1387,7 +1453,7 @@ static int64_t FSWrite(FileHandle &handle, HANDLE hFile, void *buffer, int64_t n
 	while (nr_bytes > 0) {
 		auto bytes_to_write = MinValue<idx_t>(idx_t(NumericLimits<int32_t>::Maximum()), idx_t(nr_bytes));
 		DWORD current_bytes_written = FSInternalWrite(handle, hFile, buffer, bytes_to_write, location);
-		if (current_bytes_written <= 0) {
+		if (current_bytes_written <= 0 || current_bytes_written > bytes_to_write) {
 			throw IOException({{"errno", std::to_string(errno)}}, "Could not write file \"%s\": %s", handle.path,
 			                  strerror(errno));
 		}
@@ -1435,17 +1501,18 @@ timestamp_t LocalFileSystem::GetLastModifiedTime(FileHandle &handle) {
 
 void LocalFileSystem::Truncate(FileHandle &handle, int64_t new_size) {
 	HANDLE hFile = handle.Cast<WindowsFileHandle>().fd;
-	// seek to the location
-	SetFilePointer(handle, new_size);
-	// now set the end of file position
-	if (!SetEndOfFile(hFile)) {
+	// truncate by explicit size: SetFilePointer + SetEndOfFile would cut at the handle's file pointer,
+	// which is shared per handle and moved by concurrent reads
+	FILE_END_OF_FILE_INFO file_size_info;
+	file_size_info.EndOfFile.QuadPart = new_size;
+	if (!SetFileInformationByHandle(hFile, FileEndOfFileInfo, &file_size_info, sizeof(file_size_info))) {
 		auto error = LocalFileSystem::GetLastErrorAsString();
-		throw IOException("Failure in SetEndOfFile call on file \"%s\": %s", handle.path, error);
+		throw IOException("Failure in SetFileInformationByHandle call on file \"%s\": %s", handle.path, error);
 	}
 }
 
-static DWORD WindowsGetFileAttributes(LocalFileSystem &fs, const string &filename, optional_ptr<FileOpener> opener) {
-	auto unicode_path = NormalizePathAndConvertToUnicode(fs, filename, opener);
+static DWORD WindowsGetFileAttributes(LocalFileSystem &fs, const string &filename, Context &context) {
+	auto unicode_path = NormalizePathAndConvertToUnicode(fs, filename, context);
 	return GetFileAttributesW(unicode_path.c_str());
 }
 
@@ -1453,32 +1520,53 @@ static DWORD WindowsGetFileAttributes(const std::wstring &filename) {
 	return GetFileAttributesW(filename.c_str());
 }
 
-bool LocalFileSystem::DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) {
-	DWORD attrs = WindowsGetFileAttributes(*this, directory, opener);
+bool LocalFileSystem::DirectoryExists(Context &context, const string &directory) {
+	DWORD attrs = WindowsGetFileAttributes(*this, directory, context);
 	return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
 }
 
-void LocalFileSystem::CreateDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	if (DirectoryExists(directory)) {
-		return;
-	}
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, directory, opener);
-	if (directory.empty() || !CreateDirectoryW(unicode_path.c_str(), NULL) || !DirectoryExists(directory)) {
-		auto error = LocalFileSystem::GetLastErrorAsString();
-		auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
-		throw IOException("Failed to create directory \"%s\": %s", abs_path, error);
-	}
+void LocalFileSystem::CreateDirectory(Context &context, const string &directory) {
+	CreateDirectoryExtended(context, directory, {CreateDirectoryMode::SINGLE});
 }
 
-static void DeleteDirectoryRecursive(FileSystem &fs, string directory, optional_ptr<FileOpener> opener) {
-	fs.ListFiles(directory, [&](const string &fname, bool is_directory) {
+void LocalFileSystem::CreateDirectoriesRecursive(Context &context, const string &path) {
+	CreateDirectoryExtended(context, path, {CreateDirectoryMode::RECURSIVE});
+}
+
+bool LocalFileSystem::CreateDirectoryExtended(Context &context, const string &directory,
+                                              const CreateDirectoryOptions &options) {
+	if (options.mode == CreateDirectoryMode::RECURSIVE) {
+		return BaseFileSystem::CreateDirectoryExtended(context, directory, options);
+	}
+	if (options.mode != CreateDirectoryMode::SINGLE) {
+		throw InternalException("Unknown CreateDirectoryMode");
+	}
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, directory, context);
+	if (!directory.empty() && CreateDirectoryW(unicode_path.c_str(), NULL)) {
+		return true;
+	}
+	auto error_code = GetLastError();
+	if (error_code == ERROR_ALREADY_EXISTS) {
+		auto attributes = GetFileAttributesW(unicode_path.c_str());
+		if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+			return false;
+		}
+	}
+	SetLastError(error_code);
+	auto error = LocalFileSystem::GetLastErrorAsString();
+	auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
+	throw IOException("Failed to create directory \"%s\": %s", abs_path, error);
+}
+
+static void DeleteDirectoryRecursive(BaseFileSystem &fs, string directory, Context &context) {
+	fs.ListFiles(context, directory, [&](const string &fname, bool is_directory) {
 		if (is_directory) {
-			DeleteDirectoryRecursive(fs, fs.JoinPath(directory, fname), opener);
+			DeleteDirectoryRecursive(fs, fs.JoinPath(directory, fname), context);
 		} else {
-			fs.RemoveFile(fs.JoinPath(directory, fname));
+			fs.RemoveFile(context, fs.JoinPath(directory, fname));
 		}
 	});
-	auto unicode_path = NormalizePathAndConvertToUnicode(fs, directory, opener);
+	auto unicode_path = NormalizePathAndConvertToUnicode(fs, directory, context);
 	if (!RemoveDirectoryW(unicode_path.c_str())) {
 		auto error = LocalFileSystem::GetLastErrorAsString();
 		auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
@@ -1486,18 +1574,40 @@ static void DeleteDirectoryRecursive(FileSystem &fs, string directory, optional_
 	}
 }
 
-void LocalFileSystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
-	if (FileExists(directory)) {
-		throw IOException("Attempting to delete directory \"%s\", but it is a file and not a directory!", directory);
-	}
-	if (!DirectoryExists(directory)) {
-		return;
-	}
-	DeleteDirectoryRecursive(*this, directory, opener);
+void LocalFileSystem::RemoveDirectory(Context &context, const string &directory) {
+	RemoveDirectoryExtended(context, directory, {RemoveDirectoryMode::RECURSIVE});
 }
 
-void LocalFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, opener);
+bool LocalFileSystem::RemoveDirectoryExtended(Context &context, const string &directory,
+                                              const RemoveDirectoryOptions &options) {
+	if (options.mode == RemoveDirectoryMode::RECURSIVE) {
+		if (FileExists(context, directory)) {
+			throw IOException("Attempting to delete directory \"%s\", but it is a file and not a directory!",
+			                  directory);
+		}
+		if (!DirectoryExists(context, directory)) {
+			return false;
+		}
+		DeleteDirectoryRecursive(*this, directory, context);
+		return true;
+	}
+	if (options.mode != RemoveDirectoryMode::SINGLE) {
+		throw InternalException("Unknown RemoveDirectoryMode");
+	}
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, directory, context);
+	if (RemoveDirectoryW(unicode_path.c_str())) {
+		return true;
+	}
+	auto error = GetLastError();
+	if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIR_NOT_EMPTY) {
+		return false;
+	}
+	auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
+	throw IOException("Failed to remove empty directory \"%s\": %s", abs_path, GetLastErrorAsString());
+}
+
+void LocalFileSystem::RemoveFile(Context &context, const string &filename) {
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, filename, context);
 	if (!DeleteFileW(unicode_path.c_str())) {
 		auto error = LocalFileSystem::GetLastErrorAsString();
 		auto abs_path = WindowsUtil::UnicodeToUTF8(unicode_path.c_str());
@@ -1505,10 +1615,9 @@ void LocalFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener
 	}
 }
 
-bool LocalFileSystem::ListFilesExtended(const string &directory,
-                                        const std::function<void(OpenFileInfo &info)> &callback,
-                                        optional_ptr<FileOpener> opener) {
-	auto unicode_path = NormalizePathAndConvertToUnicode(*this, directory, opener);
+bool LocalFileSystem::ListFilesExtended(Context &context, const string &directory,
+                                        const std::function<void(OpenFileInfo &info)> &callback) {
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, directory, context);
 
 	// Open a handle to the directory itself so we can use GetFileInformationByHandleEx,
 	// which returns FILE_ID_BOTH_DIR_INFO entries that include the per-file FileId
@@ -1574,19 +1683,64 @@ bool LocalFileSystem::ListFilesExtended(const string &directory,
 }
 
 void LocalFileSystem::FileSync(FileHandle &handle) {
-	HANDLE hFile = handle.Cast<WindowsFileHandle>().fd;
+	auto &windows_handle = handle.Cast<WindowsFileHandle>();
+	auto fsync_mode = windows_handle.db ? Settings::Get<FsyncModeSetting>(*windows_handle.db) : FileSyncMode::STANDARD;
+	if (fsync_mode == FileSyncMode::NONE) {
+		return;
+	}
+	HANDLE hFile = windows_handle.fd;
 	if (FlushFileBuffers(hFile) == 0) {
 		throw IOException("Could not flush file handle to disk!");
 	}
 }
 
-void LocalFileSystem::MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener) {
-	auto source_unicode = NormalizePathAndConvertToUnicode(*this, source, opener);
-	auto target_unicode = NormalizePathAndConvertToUnicode(*this, target, opener);
-	DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+static bool TryMoveFileWithPosixSemantics(HANDLE source_handle, const std::wstring &target) {
+	constexpr auto file_rename_info_ex = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22); // FileRenameInfoEx
+	const auto file_name_length = target.size() * sizeof(WCHAR);
+	const auto rename_info_size = offsetof(FILE_RENAME_INFO, FileName) + file_name_length + sizeof(WCHAR);
+	const auto rename_info_size_dw = NumericCast<DWORD>(rename_info_size);
+	auto rename_info_buffer = make_uniq_array<data_t>(rename_info_size);
+	auto rename_info = reinterpret_cast<FILE_RENAME_INFO *>(rename_info_buffer.get());
+	rename_info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+	rename_info->RootDirectory = nullptr;
+	rename_info->FileNameLength = NumericCast<DWORD>(file_name_length);
+	std::copy(target.c_str(), target.c_str() + target.size() + 1, rename_info->FileName);
 
+	return SetFileInformationByHandle(source_handle, file_rename_info_ex, rename_info, rename_info_size_dw);
+}
+
+void LocalFileSystem::MoveFile(Context &context, const string &source, const string &target) {
+	auto source_unicode = NormalizePathAndConvertToUnicode(*this, source, context);
+	auto target_unicode = NormalizePathAndConvertToUnicode(*this, target, context);
+
+	// FileRenameInfoEx renames the file identified by a handle opened with DELETE access.
+	// See https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
+	constexpr DWORD delete_access = 0x00010000L; // DELETE
+	auto raw_source_handle =
+	    CreateFileW(source_unicode.c_str(), delete_access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (raw_source_handle == INVALID_HANDLE_VALUE) {
+		auto error = GetLastErrorAsString();
+		throw IOException("Could not move file \"%s\" to \"%s\": failed to open source file: %s", source, target,
+		                  error);
+	}
+	unique_ptr<void, decltype(&CloseHandle)> source_handle(raw_source_handle, CloseHandle);
+
+	if (TryMoveFileWithPosixSemantics(source_handle.get(), target_unicode)) {
+		return;
+	}
+	auto error_code = GetLastError();
+	source_handle.reset();
+
+	if (error_code != ERROR_INVALID_PARAMETER && error_code != ERROR_NOT_SUPPORTED &&
+	    error_code != ERROR_INVALID_FUNCTION) {
+		SetLastError(error_code);
+		throw IOException("Could not move file \"%s\" to \"%s\": %s", source, target, GetLastErrorAsString());
+	}
+
+	DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
 	if (!MoveFileExW(source_unicode.c_str(), target_unicode.c_str(), flags)) {
-		throw IOException("Could not move file: %s", GetLastErrorAsString());
+		throw IOException("Could not move file \"%s\" to \"%s\": %s", source, target, GetLastErrorAsString());
 	}
 }
 
@@ -1598,6 +1752,32 @@ FileType LocalFileSystem::GetFileType(FileHandle &handle) {
 FileMetadata LocalFileSystem::Stats(FileHandle &handle) {
 	HANDLE hFile = handle.Cast<WindowsFileHandle>().fd;
 	auto file_metadata = StatsInternal(hFile, handle.GetPath());
+	file_metadata.version_tag = VersionTagFromMetadata(file_metadata);
+	return file_metadata;
+}
+
+optional<FileMetadata> LocalFileSystem::GetStatsIfExists(Context &context, const OpenFileInfo &file) {
+	const auto &path_p = file.path;
+	if (path_p.empty()) {
+		return nullopt;
+	}
+	auto unicode_path = NormalizePathAndConvertToUnicode(*this, path_p, context);
+	auto raw_handle = CreateFileW(unicode_path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (raw_handle == INVALID_HANDLE_VALUE) {
+		auto error_code = GetLastError();
+		// a name that cannot be a local file does not exist, as for ENOENT and ENOTDIR
+		if (error_code == ERROR_FILE_NOT_FOUND || error_code == ERROR_PATH_NOT_FOUND ||
+		    error_code == ERROR_INVALID_NAME || error_code == ERROR_BAD_PATHNAME || error_code == ERROR_DIRECTORY) {
+			return nullopt;
+		}
+		SetLastError(error_code);
+		throw IOException("Failed to get stats for path \"%s\": %s", path_p, GetLastErrorAsString());
+	}
+	unique_ptr<void, decltype(&CloseHandle)> handle(raw_handle, CloseHandle);
+
+	auto file_metadata = StatsInternal(handle.get(), path_p);
+	file_metadata.version_tag = VersionTagFromMetadata(file_metadata);
 	return file_metadata;
 }
 
@@ -1637,7 +1817,7 @@ bool LocalFileSystem::PathStartsWithDrive(const string &path) {
 }
 
 bool LocalFileSystem::IsPathAbsolute(const string &path) {
-	if (FileSystem::IsPathAbsolute(path)) {
+	if (BaseFileSystem::IsPathAbsolute(path)) {
 		return true;
 	}
 	// check if this is a drive letter (e.g. C:)
@@ -1647,15 +1827,15 @@ bool LocalFileSystem::IsPathAbsolute(const string &path) {
 	return false;
 }
 
-string LocalFileSystem::MakePathAbsolute(const string &path_p, optional_ptr<FileOpener> opener) {
-	auto path = ExpandPath(path_p, opener);
+string LocalFileSystem::MakePathAbsolute(const string &path_p, const string &home_directory) {
+	auto path = FileSystem::ExpandPathWithHome(path_p, home_directory);
 	auto parsed = Path::FromString(path);
 	if (parsed.IsAbsolute()) {
 		// already absolute - nothing to do
 		return parsed.ToString();
 	}
 
-	auto parsed_wd = Path::FromString(GetWorkingDirectory());
+	auto parsed_wd = Path::FromString(FileSystem::GetWorkingDirectory());
 	if (parsed.HasDrive() && parsed_wd.GetDriveChar() != parsed.GetDriveChar()) {
 		// this is relative path "C:", and this is not the drive we are on right now
 		// (referencing D: while in $PWD in C:); In this case, default as if PWD is
@@ -1733,10 +1913,9 @@ void WindowsMemoryMappedFile::Close() {
 	}
 }
 
-unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(const OpenFileInfo &path_info, FileOpenFlags flags,
-                                                            const MMapOptions &options,
-                                                            optional_ptr<FileOpener> opener) {
-	auto path = ExpandPath(path_info.path, opener);
+unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(Context &context, const OpenFileInfo &path_info,
+                                                            FileOpenFlags flags, const MMapOptions &options) {
+	auto path = FileSystem::ExpandPath(context, path_info.path);
 	flags.Verify();
 
 	bool open_read = flags.OpenForReading();
@@ -1844,11 +2023,24 @@ unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(const OpenFileInfo &
 
 #endif
 
+void LocalFileSystem::AbortFileWrite(FileHandle &handle) {
+	auto remove_path = handle.GetFlags().ExclusiveCreate();
+	auto path = handle.GetPath();
+	handle.Close();
+	if (remove_path) {
+		RemoveExpandedFile(path);
+	}
+}
+
 bool LocalFileSystem::CanSeek() {
 	return true;
 }
 
 FileWriteMode LocalFileSystem::GetWriteMode(FileHandle &handle) {
+	auto type = GetFileType(handle);
+	if (type == FileType::FILE_TYPE_FIFO || type == FileType::FILE_TYPE_CHARDEV) {
+		return FileWriteMode::SEQUENTIAL;
+	}
 	return FileWriteMode::POSITIONAL;
 }
 
@@ -1856,13 +2048,17 @@ bool LocalFileSystem::OnDiskFile(FileHandle &handle) {
 	return true;
 }
 
-string LocalFileSystem::CanonicalizePath(const string &input, optional_ptr<FileOpener> opener) {
+string LocalFileSystem::CanonicalizePath(Context &context, const string &input) {
+	return CanonicalizePathWithHome(input, FileSystem::GetHomeDirectory(context));
+}
+
+string LocalFileSystem::CanonicalizePathWithHome(const string &input, const string &home_directory) {
 	auto path_sep = PathSeparator(input);
 	if (path_sep.size() != 1) {
 		throw InternalException("path separator can only be a single byte for local file systems");
 	}
 	// make the path absolute
-	string path = MakePathAbsolute(input, opener);
+	string path = MakePathAbsolute(input, home_directory);
 
 	string current = path;
 	string remainder;
@@ -1883,7 +2079,7 @@ string LocalFileSystem::CanonicalizePath(const string &input, optional_ptr<FileO
 			// this is a drive only (e.g. C:\)
 			// if we reach this, this is an unknown drive letter
 			// use fallback canonicalize for the remainder
-			return current + FileSystem::CanonicalizePath(remainder);
+			return current + BaseFileSystem::GenericCanonicalizePath(remainder);
 		}
 		// move up one directory
 		optional_idx sep_idx;
@@ -1930,7 +2126,7 @@ string LocalFileSystem::CanonicalizePath(const string &input, optional_ptr<FileO
 		}
 	}
 	// failed to canonicalize path - fallback to generic canonicalization
-	return FileSystem::CanonicalizePath(path);
+	return BaseFileSystem::GenericCanonicalizePath(path);
 }
 
 string LocalFileSystem::VersionTagFromMetadata(const FileMetadata &stats) {
@@ -1952,8 +2148,7 @@ void LocalFileSystem::FillFileOptions(const FileMetadata &file_metadata, unorder
 }
 
 string LocalFileSystem::GetVersionTag(FileHandle &handle) {
-	auto stats = handle.Stats();
-	return VersionTagFromMetadata(stats);
+	return handle.Stats().version_tag;
 }
 
 void LocalFileSystem::Seek(FileHandle &handle, idx_t location) {
@@ -1989,19 +2184,34 @@ static bool IsSymbolicLink(const string &path) {
 #endif
 }
 
-vector<OpenFileInfo> LocalFileSystem::FetchFileWithoutGlob(const string &path, optional_ptr<FileOpener> opener,
-                                                           bool absolute_path) {
+vector<OpenFileInfo> LocalFileSystem::FetchFileWithoutGlob(const string &path, Context &context, bool absolute_path) {
 	vector<OpenFileInfo> result;
-	if (FileExists(path, opener) || IsPipe(path, opener)) {
+	// a regular file comes with its type, size, modification time and version tag, as from a glob
+	auto add_file = [&](const string &file_path) {
+		OpenFileInfo info(file_path);
+		auto file_metadata = GetStatsIfExists(context, info);
+		if (file_metadata) {
+			info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+			auto &options = info.extended_info->options;
+			options.emplace("type", Value("file"));
+			FillFileOptions(*file_metadata, options);
+		}
+		result.push_back(std::move(info));
+	};
+	if (FileExists(context, path)) {
+		add_file(path);
+	} else if (IsPipe(context, path)) {
 		result.emplace_back(path);
 	} else if (!absolute_path) {
 		Value value;
-		if (opener && opener->TryGetCurrentSetting("file_search_path", value)) {
+		if (context.TryGetCurrentSetting("file_search_path", value)) {
 			auto search_paths_str = value.ToString();
 			vector<std::string> search_paths = StringUtil::Split(search_paths_str, ',');
 			for (const auto &search_path : search_paths) {
 				auto joined_path = JoinPath(search_path, path);
-				if (FileExists(joined_path, opener) || IsPipe(joined_path, opener)) {
+				if (FileExists(context, joined_path)) {
+					add_file(joined_path);
+				} else if (IsPipe(context, joined_path)) {
 					result.emplace_back(joined_path);
 				}
 			}
@@ -2011,7 +2221,7 @@ vector<OpenFileInfo> LocalFileSystem::FetchFileWithoutGlob(const string &path, o
 }
 
 struct PathSplit {
-	PathSplit(LocalFileSystem &fs, string path_p) : path(std::move(path_p)), has_glob(fs.HasGlob(path)) {
+	PathSplit(LocalFileSystem &fs, string path_p) : path(std::move(path_p)), has_glob(FileSystem::HasGlob(path)) {
 	}
 
 	string path;
@@ -2042,9 +2252,10 @@ struct ExpandDirectory {
 	}
 };
 
-static void CrawlDirectoryLevel(FileSystem &fs, const string &path, optional_ptr<vector<OpenFileInfo>> files,
+static void CrawlDirectoryLevel(Context &context, LocalFileSystem &fs, const string &path,
+                                optional_ptr<vector<OpenFileInfo>> files,
                                 std::priority_queue<ExpandDirectory> &directories, idx_t split_index) {
-	fs.ListFiles(path, [&](OpenFileInfo &info) {
+	fs.ListFiles(context, path, [&](OpenFileInfo &info) {
 		info.path = fs.JoinPath(path, info.path);
 		if (IsSymbolicLink(info.path)) {
 			return;
@@ -2058,9 +2269,9 @@ static void CrawlDirectoryLevel(FileSystem &fs, const string &path, optional_ptr
 	});
 }
 
-static void GlobFilesInternal(FileSystem &fs, const string &path, const string &glob, bool match_directory,
-                              vector<OpenFileInfo> &result) {
-	fs.ListFiles(path, [&](OpenFileInfo &info) {
+static void GlobFilesInternal(Context &context, LocalFileSystem &fs, const string &path, const string &glob,
+                              bool match_directory, vector<OpenFileInfo> &result) {
+	fs.ListFiles(context, path, [&](OpenFileInfo &info) {
 		bool is_directory = FileSystem::IsDirectory(info);
 		if (is_directory != match_directory) {
 			return;
@@ -2074,7 +2285,7 @@ static void GlobFilesInternal(FileSystem &fs, const string &path, const string &
 
 struct LocalGlobResult : public LazyMultiFileList {
 public:
-	LocalGlobResult(LocalFileSystem &fs, const string &path, FileGlobOptions options, optional_ptr<FileOpener> opener);
+	LocalGlobResult(LocalFileSystem &fs, const string &path, FileGlobOptions options, Context &context);
 
 protected:
 	bool ExpandNextPath() const override;
@@ -2082,17 +2293,15 @@ protected:
 private:
 	LocalFileSystem &fs;
 	string path;
-	optional_ptr<FileOpener> opener;
+	Context &context;
 	vector<PathSplit> splits;
 	bool absolute_path = false;
 	mutable std::priority_queue<ExpandDirectory> expand_directories;
 	mutable bool finished = false;
 };
 
-LocalGlobResult::LocalGlobResult(LocalFileSystem &fs, const string &path_p, FileGlobOptions options_p,
-                                 optional_ptr<FileOpener> opener)
-    : LazyMultiFileList(FileOpener::TryGetClientContext(opener)), fs(fs), path(fs.ExpandPath(path_p, opener)),
-      opener(opener) {
+LocalGlobResult::LocalGlobResult(LocalFileSystem &fs, const string &path_p, FileGlobOptions options_p, Context &context)
+    : LazyMultiFileList(context), fs(fs), path(FileSystem::ExpandPath(context, path_p)), context(context) {
 	if (path.empty()) {
 		finished = true;
 		return;
@@ -2115,22 +2324,22 @@ LocalGlobResult::LocalGlobResult(LocalFileSystem &fs, const string &path_p, File
 	}
 	if (!splits.empty() && splits[0].path == "~") {
 		// starts with home directory
-		auto home_directory = fs.GetHomeDirectory(opener);
+		auto home_directory = FileSystem::GetHomeDirectory(context);
 		if (!home_directory.empty()) {
 			absolute_path = true;
 			splits[0].path = home_directory;
 			D_ASSERT(path[0] == '~');
-			if (!fs.HasGlob(path)) {
-				expanded_files = fs.FetchFileWithoutGlob(home_directory + path.substr(1), opener, absolute_path);
+			if (!FileSystem::HasGlob(path)) {
+				expanded_files = fs.FetchFileWithoutGlob(home_directory + path.substr(1), context, absolute_path);
 				finished = true;
 				return;
 			}
 		}
 	}
 	// Check if the path has a glob at all
-	if (!fs.HasGlob(path)) {
+	if (!FileSystem::HasGlob(path)) {
 		// no glob: return only the file (if it exists or is a pipe)
-		expanded_files = fs.FetchFileWithoutGlob(path, opener, absolute_path);
+		expanded_files = fs.FetchFileWithoutGlob(path, context, absolute_path);
 		finished = true;
 		return;
 	}
@@ -2143,7 +2352,7 @@ LocalGlobResult::LocalGlobResult(LocalFileSystem &fs, const string &path_p, File
 	} else {
 		// If file_search_path is set, use those paths as the first glob elements
 		Value value;
-		if (opener && opener->TryGetCurrentSetting("file_search_path", value)) {
+		if (context.TryGetCurrentSetting("file_search_path", value)) {
 			auto search_paths_str = value.ToString();
 			auto search_paths = StringUtil::Split(search_paths_str, ',');
 			for (const auto &search_path : search_paths) {
@@ -2168,7 +2377,7 @@ bool LocalGlobResult::ExpandNextPath() const {
 		if (expanded_files.empty()) {
 			// no result found that matches the glob
 			// last ditch effort: search the path as a string literal
-			expanded_files = fs.FetchFileWithoutGlob(path, opener, absolute_path);
+			expanded_files = fs.FetchFileWithoutGlob(path, context, absolute_path);
 		}
 		finished = true;
 		return false;
@@ -2198,7 +2407,7 @@ bool LocalGlobResult::ExpandNextPath() const {
 			if (is_last_component) {
 				// last component - we are emitting a result here
 				auto filename = fs.JoinPath(current_path, next_component);
-				if (fs.FileExists(filename, opener) || fs.DirectoryExists(filename, opener)) {
+				if (fs.FileExists(context, filename) || fs.DirectoryExists(context, filename)) {
 					expanded_files.emplace_back(std::move(filename));
 				}
 			} else {
@@ -2212,23 +2421,23 @@ bool LocalGlobResult::ExpandNextPath() const {
 			if (is_last_component) {
 				// the crawl is the last component - we are looking for files in this directory
 				// any directories we encounter are added to the expand directories
-				CrawlDirectoryLevel(fs, current_path, expanded_files, expand_directories, split_index);
+				CrawlDirectoryLevel(context, fs, current_path, expanded_files, expand_directories, split_index);
 			} else {
 				// not the last crawl
 				// ** also matches the current directory (i.e. dir/**/file.parquet also matches dir/file.parquet)
 				expand_directories.emplace(current_path, split_index + 1);
 				// now crawl the contents of this directory - but don't add any files we find
-				CrawlDirectoryLevel(fs, current_path, nullptr, expand_directories, split_index);
+				CrawlDirectoryLevel(context, fs, current_path, nullptr, expand_directories, split_index);
 			}
 		} else {
 			// glob this directory according to the next component
 			if (is_last_component) {
 				// last component - match files and place them in the result
-				GlobFilesInternal(fs, current_path, next_component, false, expanded_files);
+				GlobFilesInternal(context, fs, current_path, next_component, false, expanded_files);
 			} else {
 				// not the last component - match directories and add to expansion list
 				vector<OpenFileInfo> child_directories;
-				GlobFilesInternal(fs, current_path, next_component, true, child_directories);
+				GlobFilesInternal(context, fs, current_path, next_component, true, child_directories);
 				for (auto &file : child_directories) {
 					expand_directories.emplace(std::move(file.path), split_index + 1);
 				}
@@ -2238,13 +2447,9 @@ bool LocalGlobResult::ExpandNextPath() const {
 	return true;
 }
 
-unique_ptr<MultiFileList> LocalFileSystem::GlobFilesExtended(const string &path, const FileGlobInput &input,
-                                                             optional_ptr<FileOpener> opener) {
-	return make_uniq<LocalGlobResult>(*this, path, FileGlobOptions::ALLOW_EMPTY, opener);
-}
-
-unique_ptr<FileSystem> FileSystem::CreateLocal() {
-	return make_uniq<LocalFileSystem>();
+unique_ptr<MultiFileList> LocalFileSystem::GlobFilesExtended(Context &context, const string &path,
+                                                             const FileGlobInput &input) {
+	return make_uniq<LocalGlobResult>(*this, path, FileGlobOptions::ALLOW_EMPTY, context);
 }
 
 } // namespace duckdb

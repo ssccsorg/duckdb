@@ -20,7 +20,7 @@
 
 namespace duckdb {
 
-class ClientContext;
+class Context;
 class TaskExecutor;
 
 //! Compile-time policy used by the async write layers.
@@ -84,7 +84,7 @@ class AsyncWriteQueue {
 	friend class AsyncWriteQueueTaskGuard;
 
 public:
-	DUCKDB_API AsyncWriteQueue(ClientContext &client_context, AsyncWriteTarget &target);
+	DUCKDB_API AsyncWriteQueue(Context &context, AsyncWriteTarget &target);
 	DUCKDB_API ~AsyncWriteQueue();
 
 	AsyncWriteQueue(const AsyncWriteQueue &) = delete;
@@ -105,6 +105,8 @@ public:
 	DUCKDB_API void Flush();
 	//! Wait for all writes and close the queue.
 	DUCKDB_API void Close();
+	//! Stop scheduling writes, discard pending requests, and wait for scheduled requests.
+	DUCKDB_API void AbortWrites();
 	//! Surface an error thrown by an async drain task.
 	DUCKDB_API void RethrowTaskError();
 
@@ -151,7 +153,7 @@ private:
 	void CancelPendingRequestsAfterFailure(const ErrorData &error) noexcept;
 
 private:
-	ClientContext &client_context;
+	Context &context;
 	AsyncWriteTarget &target;
 	//! Maximum scheduled/running write tasks for this queue.
 	idx_t max_active_tasks = 1;
@@ -212,7 +214,7 @@ public:
 	enum class SchedulePolicy : uint8_t { THRESHOLD, FORCE };
 
 public:
-	DUCKDB_API ManagedAsyncWriteQueue(ClientContext &client_context, AsyncWriteTarget &target);
+	DUCKDB_API ManagedAsyncWriteQueue(Context &context, AsyncWriteTarget &target);
 	DUCKDB_API ~ManagedAsyncWriteQueue() override;
 
 	ManagedAsyncWriteQueue(const ManagedAsyncWriteQueue &) = delete;
@@ -236,6 +238,8 @@ public:
 	DUCKDB_API void WaitAll();
 	//! Drain all writes, close the queue, and release the TemporaryMemoryState reservation.
 	DUCKDB_API void Close();
+	//! Stop scheduling writes, discard pending requests, and wait for submitted requests.
+	DUCKDB_API void AbortWrites();
 	//! Release the queue's TemporaryMemoryState reservation.
 	DUCKDB_API void ReleaseMemoryReservation();
 	//! Surface an error thrown by an async drain task.
@@ -295,7 +299,7 @@ private:
 	void Write(data_ptr_t buffer, idx_t size, idx_t offset) override;
 
 private:
-	ClientContext &client_context;
+	Context &context;
 	AsyncWriteTarget &target;
 
 	//! Low-level positional request scheduler.
@@ -327,6 +331,8 @@ private:
 //! V1 is a contiguous logical write queue: each RegisterWrite offset must match the next expected offset.
 //! Callers are responsible for assigning offsets and externally serializing RegisterWrite calls.
 class ManagedAsyncWriteStreamQueue : private AsyncWriteTarget {
+	friend class ManagedAsyncWriteQueueTest;
+
 public:
 	//! Whether registering a payload may schedule an async drain request immediately.
 	enum class ScheduleMode : uint8_t { ALLOW, DEFER };
@@ -336,7 +342,7 @@ public:
 	enum class BatchDrainMode : uint8_t { PRESERVE_BATCH, FORCE_CLOSE_BATCH };
 
 public:
-	DUCKDB_API ManagedAsyncWriteStreamQueue(ClientContext &client_context, ManagedAsyncWriteStreamTarget &target);
+	DUCKDB_API ManagedAsyncWriteStreamQueue(Context &context, ManagedAsyncWriteStreamTarget &target);
 	DUCKDB_API ~ManagedAsyncWriteStreamQueue() override;
 
 	ManagedAsyncWriteStreamQueue(const ManagedAsyncWriteStreamQueue &) = delete;
@@ -364,6 +370,8 @@ public:
 	DUCKDB_API void WaitAll(BatchDrainMode batch_drain_mode = BatchDrainMode::PRESERVE_BATCH);
 	//! Drain all writes, close any open registration batch, and release the TemporaryMemoryState reservation.
 	DUCKDB_API void Close();
+	//! Stop scheduling writes, discard pending writes, and wait for submitted writes.
+	DUCKDB_API void AbortWrites();
 	//! Reset the next expected contiguous offset after all registered writes have drained.
 	DUCKDB_API void ResetNextOffset(idx_t offset);
 	//! Release the queue's TemporaryMemoryState reservation.
@@ -429,7 +437,7 @@ private:
 	void Write(data_ptr_t buffer, idx_t size, idx_t offset) override;
 
 private:
-	ClientContext &client_context;
+	Context &context;
 	ManagedAsyncWriteStreamTarget &target;
 
 	//! Managed queue that owns TMM reservation, backpressure, and task scheduling for physical write requests.

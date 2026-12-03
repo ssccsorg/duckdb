@@ -9,6 +9,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -106,8 +107,27 @@ struct ListReduceRebindResult {
 	bool override_has_accumulator_type = false;
 };
 
-ListReduceRebindResult MaybeRebindListReduceLambda(ClientContext &context, idx_t depth,
-                                                   const vector<LogicalType> &function_child_types,
+//! Avoid repeated rebinds for DECIMAL type widening by forcing the lambda return type to the chosen accumulator type
+//! when decimals are involved
+static void CastDecimalLambdaToAccumulatorType(ClientContext &context, BindResult &bind_lambda_result,
+                                               const LogicalType &accumulator_type) {
+	auto &rebound_lambda_expr = bind_lambda_result.expression->Cast<BoundLambdaExpression>();
+	const auto return_type = rebound_lambda_expr.LambdaExpr()->GetReturnType();
+	if (return_type == accumulator_type ||
+	    (!TypeContainsDecimal(accumulator_type) && !TypeContainsDecimal(return_type))) {
+		return;
+	}
+	auto cast_expr = BoundCastExpression::AddCastToType(context, std::move(rebound_lambda_expr.LambdaExprMutable()),
+	                                                    accumulator_type);
+	if (!cast_expr) {
+		throw BinderException("Could not cast lambda return type %s to accumulator type %s", return_type.ToString(),
+		                      accumulator_type.ToString());
+	}
+	rebound_lambda_expr.LambdaExprMutable() = std::move(cast_expr);
+}
+
+ListReduceRebindResult MaybeRebindListReduceLambda(ClientContext &context, const DecimalWidthLimit &decimal_width_limit,
+                                                   idx_t depth, const vector<LogicalType> &function_child_types,
                                                    bind_lambda_function_t bind_lambda_function,
                                                    BindResult &bind_lambda_result,
                                                    const bind_lambda_expression_t &bind_lambda_expression,
@@ -134,12 +154,14 @@ ListReduceRebindResult MaybeRebindListReduceLambda(ClientContext &context, idx_t
 	LogicalType accumulator_type;
 	if (has_initial) {
 		const auto &initial_type = function_child_types[2];
-		if (!LogicalType::TryGetMaxLogicalType(context, initial_type, lambda_return_type, accumulator_type)) {
+		if (!LogicalType::TryGetMaxLogicalType(context, initial_type, lambda_return_type, accumulator_type,
+		                                       decimal_width_limit)) {
 			throw BinderException("No common super type between initial value type %s and lambda return type %s",
 			                      initial_type.ToString(), lambda_return_type.ToString());
 		}
 	} else {
-		if (!LogicalType::TryGetMaxLogicalType(context, list_child_type, lambda_return_type, accumulator_type)) {
+		if (!LogicalType::TryGetMaxLogicalType(context, list_child_type, lambda_return_type, accumulator_type,
+		                                       decimal_width_limit)) {
 			throw BinderException("No common super type between list element type %s and lambda return type %s",
 			                      list_child_type.ToString(), lambda_return_type.ToString());
 		}
@@ -158,22 +180,7 @@ ListReduceRebindResult MaybeRebindListReduceLambda(ClientContext &context, idx_t
 			bind_lambda_result.error.Throw();
 		}
 
-		auto &rebound_lambda_expr = bind_lambda_result.expression->Cast<BoundLambdaExpression>();
-		// Avoid repeated rebinds for DECIMAL type widening by forcing the lambda return type to the chosen
-		// accumulator type when decimals are involved.
-		if (TypeContainsDecimal(accumulator_type) ||
-		    TypeContainsDecimal(rebound_lambda_expr.LambdaExpr()->GetReturnType())) {
-			if (rebound_lambda_expr.LambdaExpr()->GetReturnType() != accumulator_type) {
-				const auto old_return_type = rebound_lambda_expr.LambdaExpr()->GetReturnType();
-				auto cast_expr = BoundCastExpression::AddCastToType(
-				    context, std::move(rebound_lambda_expr.LambdaExprMutable()), accumulator_type);
-				if (!cast_expr) {
-					throw BinderException("Could not cast lambda return type %s to accumulator type %s",
-					                      old_return_type.ToString(), accumulator_type.ToString());
-				}
-				rebound_lambda_expr.LambdaExprMutable() = std::move(cast_expr);
-			}
-		}
+		CastDecimalLambdaToAccumulatorType(context, bind_lambda_result, accumulator_type);
 		result.did_rebind = true;
 		result.capture_child_types = std::move(rebind_child_types);
 	} else if (accumulator_type != list_child_type) {
@@ -188,6 +195,7 @@ ListReduceRebindResult MaybeRebindListReduceLambda(ClientContext &context, idx_t
 		if (bind_lambda_result.HasError()) {
 			bind_lambda_result.error.Throw();
 		}
+		CastDecimalLambdaToAccumulatorType(context, bind_lambda_result, accumulator_type);
 		result.did_rebind = true;
 		result.override_accumulator_type_storage = accumulator_type;
 		result.override_has_accumulator_type = true;
@@ -207,7 +215,8 @@ BindResult ExpressionBinder::TryBindLambdaOrJson(FunctionExpression &function, i
 
 	auto setting = Settings::Get<LambdaSyntaxSetting>(context);
 	bool invalid_syntax = setting != LambdaSyntax::ENABLE_SINGLE_ARROW && syntax_type == LambdaSyntaxType::SINGLE_ARROW;
-	bool warn_deprecated_syntax = setting == LambdaSyntax::DEFAULT && syntax_type == LambdaSyntaxType::SINGLE_ARROW;
+	// only arrow lambdas reach this point
+	bool warn_deprecated_syntax = setting == LambdaSyntax::DEFAULT;
 	const string msg = "Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, "
 	                   "i.e.., lambda x, i: x + i, before DuckDB's next release.\n"
 	                   "Use SET lambda_syntax='ENABLE_SINGLE_ARROW' to revert to the deprecated behavior.\n"
@@ -238,6 +247,10 @@ BindResult ExpressionBinder::TryBindLambdaOrJson(FunctionExpression &function, i
 		throw BinderException(msg);
 	}
 
+	// The lambda reading failed - the JSON reading binds the same nodes from scratch. Any child the
+	// lambda attempt already bound is therefore bound twice, which repeats that bind's side effects
+	// (correlated-column registration, subquery planning). Only the deprecated arrow syntax is
+	// ambiguous enough to reach here, so this goes away with it rather than being worked around.
 	auto json_bind_result = BindFunction(function, func.Cast<ScalarFunctionCatalogEntry>(), depth);
 	if (!json_bind_result.HasError()) {
 		return json_bind_result;
@@ -252,14 +265,13 @@ BindResult ExpressionBinder::TryBindLambdaOrJson(FunctionExpression &function, i
 CatalogEntry &ExpressionBinder::BindFunction(FunctionExpression &function) {
 	QueryErrorContext error_context(function.GetQueryLocation());
 
-	ColumnQualifier qualifier(binder);
+	ColumnQualifier qualifier(binder, lambda_bindings);
 	auto func = qualifier.QualifyFunction(function);
 	if (!func) {
+		auto bound_name = Binder::BindTableName(binder.EntryRetriever(), function.GetQualifiedName());
 		// function was not found - check if we this is a table function (to throw a more helpful error message)
-		EntryLookupInfo table_function_lookup(CatalogType::TABLE_FUNCTION_ENTRY, QualifiedName(function.FunctionName()),
-		                                      error_context);
-		auto table_func = GetCatalogEntry(function.GetQualifiedName().Catalog(), function.GetQualifiedName().Schema(),
-		                                  table_function_lookup, OnEntryNotFound::RETURN_NULL);
+		EntryLookupInfo table_function_lookup(CatalogType::TABLE_FUNCTION_ENTRY, bound_name, error_context);
+		auto table_func = GetCatalogEntry(table_function_lookup, OnEntryNotFound::RETURN_NULL);
 		if (table_func) {
 			throw BinderException(function,
 			                      "Function %s is a table function but it was used as a scalar function. This "
@@ -267,12 +279,30 @@ CatalogEntry &ExpressionBinder::BindFunction(FunctionExpression &function) {
 			                      function.FunctionName());
 		}
 		// not a table function - rebind to throw an error
-		EntryLookupInfo function_lookup(CatalogType::SCALAR_FUNCTION_ENTRY, QualifiedName(function.FunctionName()),
-		                                error_context);
-		func = GetCatalogEntry(function.GetQualifiedName().Catalog(), function.GetQualifiedName().Schema(),
-		                       function_lookup, OnEntryNotFound::THROW_EXCEPTION);
+		EntryLookupInfo function_lookup(CatalogType::SCALAR_FUNCTION_ENTRY, bound_name, error_context);
+		func = GetCatalogEntry(function_lookup, OnEntryNotFound::THROW_EXCEPTION);
 	}
 	return *func;
+}
+
+//! Rewrite a call that resolved to the built-in has_error into the HAS_ERROR operator and bind that.
+//! The operator binds its argument itself (per-row error capture, TRY transport for nested subqueries),
+//! so the rewrite must happen before the children are bound.
+BindResult ExpressionBinder::BindHasErrorFunction(FunctionExpression &function, idx_t depth,
+                                                  unique_ptr<ParsedExpression> &expr_ptr) {
+	if (function.GetArguments().size() != 1) {
+		throw BinderException(function, "Wrong number of arguments provided to HAS_ERROR expression");
+	}
+	auto &argument = function.GetArgumentsMutable()[0];
+	if (argument.HasName()) {
+		throw BinderException(function, "Named arguments are not supported in HAS_ERROR expression");
+	}
+	auto op = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_HAS_ERROR);
+	op->GetChildrenMutable().push_back(std::move(argument.GetExpressionMutable()));
+	op->SetQueryLocation(function.GetQueryLocation());
+	op->SetAlias(function.GetAlias());
+	expr_ptr = std::move(op);
+	return BindExpression(expr_ptr->Cast<OperatorExpression>(), depth);
 }
 
 BindResult ExpressionBinder::BindExpression(FunctionExpression &function, idx_t depth,
@@ -294,6 +324,11 @@ BindResult ExpressionBinder::BindExpression(FunctionExpression &function, idx_t 
 
 	switch (func.type) {
 	case CatalogType::SCALAR_FUNCTION_ENTRY: {
+		if (func.internal && func.name == "has_error" && func.ParentCatalog().IsSystemCatalog()) {
+			// the built-in has_error binds as the HAS_ERROR operator, whose executor captures errors
+			// raised while evaluating the argument; a user function of the same name resolves normally
+			return BindHasErrorFunction(function, depth, expr_ptr);
+		}
 		auto child = function.IsLambdaFunction();
 		if (child) {
 			auto syntax_type = child->Cast<LambdaExpression>().GetLambdaSyntaxType();
@@ -302,11 +337,22 @@ BindResult ExpressionBinder::BindExpression(FunctionExpression &function, idx_t 
 		return BindFunction(function, func.Cast<ScalarFunctionCatalogEntry>(), depth);
 	}
 	case CatalogType::MACRO_ENTRY:
-		// macro function
+		// macro function - a prepared statement must be re-bound when the macro changes
+		if (!func.ParentCatalog().IsSystemCatalog()) {
+			binder.GetStatementProperties().RegisterDBRead(func.ParentCatalog(), context);
+		}
 		return BindMacro(function, func.Cast<ScalarMacroCatalogEntry>(), depth, expr_ptr);
-	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
-		// aggregate function
+	case CatalogType::AGGREGATE_FUNCTION_ENTRY: {
+		// an aggregate belongs to the innermost query level in which one of its arguments resolves a
+		// column of that level, so that the level collecting it is the one the arguments refer to
+		if (!binder.GetEnclosingScopes().empty()) {
+			auto owner = ResolveAggregateOwner(function, 0);
+			if (owner.IsValid() && owner.GetIndex() != 0) {
+				return BindAggregateInEnclosingScope(function, owner.GetIndex(), depth, expr_ptr);
+			}
+		}
 		return BindAggregate(function, func.Cast<AggregateFunctionCatalogEntry>(), depth);
+	}
 	case CatalogType::WINDOW_FUNCTION_ENTRY:
 		// window function
 		return BindWindow(function, func.Cast<WindowFunctionCatalogEntry>(), depth);
@@ -315,13 +361,54 @@ BindResult ExpressionBinder::BindExpression(FunctionExpression &function, idx_t 
 	}
 }
 
+BindResult ExpressionBinder::BindAggregateInEnclosingScope(FunctionExpression &aggregate, idx_t owner, idx_t depth,
+                                                           unique_ptr<ParsedExpression> &expr_ptr) {
+	// Bind a copy at each candidate scope. Binding rewrites the nodes it manages to bind - a column
+	// reference becomes the qualified form of the scope that owns it - so a failed attempt must not be
+	// handed to the next scope out. Moving the original aside also keeps `aggregate` valid throughout,
+	// since it aliases the node `expr_ptr` held on entry.
+	auto original = std::move(expr_ptr);
+	ErrorData bind_error;
+	for (optional_idx scope = owner; scope.IsValid(); scope = ResolveAggregateOwner(aggregate, scope.GetIndex() + 1)) {
+		expr_ptr = original->Copy();
+		auto result = DispatchToScope(scope.GetIndex(), expr_ptr, depth);
+		if (!result.HasError()) {
+			return result;
+		}
+		if (!bind_error.HasError()) {
+			// report the innermost owner's error: that is the level the arguments actually name
+			bind_error = std::move(result.error);
+		}
+	}
+	expr_ptr = std::move(original);
+	return BindResult(std::move(bind_error));
+}
+
 BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFunctionCatalogEntry &func, idx_t depth) {
+	// a bound subquery cannot be copied, so keep the parsed arguments to bind them again for the named fallback
+	vector<FunctionArgument> named_fallback;
+	if (function.IsLegacyFunctionCall()) {
+		for (auto &arg : function.GetArguments()) {
+			if (!arg.GetName().empty()) {
+				for (auto &fallback_arg : function.GetArguments()) {
+					named_fallback.push_back(fallback_arg.Copy());
+				}
+				break;
+			}
+		}
+	}
+
 	// bind the children of the function expression
 	ErrorData error;
 
 	// bind each child
+	vector<unique_ptr<Expression>> bound_children;
 	for (idx_t i = 0; i < function.GetArguments().size(); i++) {
-		BindChild(function.GetArgumentsMutable()[i].GetExpressionMutable(), depth, error);
+		// legacy function calls cannot have named arguments, so we ignore the names of the arguments during binding
+		// and pass them all positionally. We do alias them by their name though, so that alias-capturing functions
+		// (e.g. struct_pack) still work and so that re-serializing to the old format can match arguments by name.
+		auto &arg = function.GetArgumentsMutable()[i];
+		bound_children.push_back(BindChild(arg.GetExpressionMutable(), depth, error, arg.GetName()));
 	}
 
 	if (error.HasError()) {
@@ -337,17 +424,9 @@ BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFu
 	// overload.
 	vector<pair<Identifier, unique_ptr<Expression>>> arguments;
 	arguments.reserve(function.GetArguments().size());
-	for (auto &arg : function.GetArgumentsMutable()) {
-		auto &bound_arg = BoundExpression::GetExpression(*arg.GetExpressionMutable());
-
-		// legacy function calls cannot have named arguments, so we ignore the names of the arguments during binding
-		// and pass them all positionally. We do alias them by their name though, so that alias-capturing functions
-		// (e.g. struct_pack) still work and so that re-serializing to the old format can match arguments by name.
-		// Only override the alias when the argument actually carries a name, otherwise we would clobber the
-		// display alias the binding assigned (e.g. clearing a column reference's name to its raw binding).
-		if (!arg.GetName().empty()) {
-			bound_arg->SetAlias(arg.GetName());
-		}
+	for (idx_t i = 0; i < function.GetArgumentsMutable().size(); i++) {
+		auto &arg = function.GetArgumentsMutable()[i];
+		auto bound_arg = std::move(bound_children[i]);
 		if (function.IsLegacyFunctionCall()) {
 			arguments.emplace_back(string(), std::move(bound_arg));
 		} else {
@@ -357,6 +436,22 @@ BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFu
 
 	FunctionBinder function_binder(binder);
 	auto result = function_binder.BindScalarFunction(func, std::move(arguments), error, function.IsOperator(), &binder);
+	if (!result && !named_fallback.empty()) {
+		// a legacy call that does not bind positionally may use names the function declares (e.g. **kwargs)
+		ErrorData named_error;
+		vector<pair<Identifier, unique_ptr<Expression>>> named_arguments;
+		for (auto &arg : named_fallback) {
+			auto bound_arg = BindChild(arg.GetExpressionMutable(), depth, named_error, arg.GetName());
+			if (named_error.HasError()) {
+				break;
+			}
+			named_arguments.emplace_back(arg.GetName(), std::move(bound_arg));
+		}
+		if (!named_error.HasError()) {
+			result = function_binder.BindScalarFunction(func, std::move(named_arguments), named_error,
+			                                            function.IsOperator(), &binder);
+		}
+	}
 	if (!result) {
 		error.AddQueryLocation(function);
 		error.Throw();
@@ -390,6 +485,7 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 	}
 
 	vector<LogicalType> function_child_types;
+	vector<unique_ptr<Expression>> bound_children(function.GetArguments().size());
 	ErrorData error;
 
 	for (idx_t i = 0; i < function.GetArguments().size(); i++) {
@@ -403,22 +499,21 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 			                  "'. You might need to add explicit type casts.");
 		}
 
-		BindChild(function.GetArgumentsMutable()[i].GetExpressionMutable(), depth, error);
+		bound_children[i] = BindChild(function.GetArgumentsMutable()[i].GetExpressionMutable(), depth, error);
 		if (error.HasError()) {
 			return BindResult(std::move(error));
 		}
 
-		const auto &child = BoundExpression::GetExpression(*args[i].GetExpressionMutable());
-		function_child_types.push_back(child->GetReturnType());
+		function_child_types.push_back(bound_children[i]->GetReturnType());
 	}
 
 	if (lambda_expr_idx == 1) {
 		// get the logical type of the children of the list
-		auto &list_child = BoundExpression::GetExpression(*args[0].GetExpressionMutable());
-		if (list_child->GetReturnType().id() != LogicalTypeId::LIST &&
-		    list_child->GetReturnType().id() != LogicalTypeId::ARRAY &&
-		    list_child->GetReturnType().id() != LogicalTypeId::SQLNULL &&
-		    list_child->GetReturnType().id() != LogicalTypeId::UNKNOWN) {
+		auto &list_child = *bound_children[0];
+		if (list_child.GetReturnType().id() != LogicalTypeId::LIST &&
+		    list_child.GetReturnType().id() != LogicalTypeId::ARRAY &&
+		    list_child.GetReturnType().id() != LogicalTypeId::SQLNULL &&
+		    list_child.GetReturnType().id() != LogicalTypeId::UNKNOWN) {
 			return BindResult("Invalid LIST argument during lambda function binding!");
 		}
 	}
@@ -427,7 +522,8 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 	auto &lambda_expr = args[lambda_expr_idx].GetExpressionMutable()->Cast<LambdaExpression>();
 
 	unique_ptr<ParsedExpression> lambda_expr_copy;
-	const bool is_list_reduce = func.name == "list_reduce";
+	// the aliases of list_reduce (e.g. reduce) are separate catalog entries
+	const bool is_list_reduce = func.name == "list_reduce" || func.alias_of == "list_reduce";
 	if (is_list_reduce) {
 		// We have to make this copy before binding in case we have to double-bind
 		lambda_expr_copy = lambda_expr.Copy();
@@ -453,9 +549,9 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 		// list_reduce requires binding the lambda function a second time as there is a cyclical dependency between its
 		// acc parameter type and its return type. This is resolved by initially binding it with acc = initial, and then
 		// rebinding it with acc = return type
-		auto rebind_result =
-		    MaybeRebindListReduceLambda(context, depth, function_child_types, bind_lambda_function, bind_lambda_result,
-		                                bind_lambda_expression, nullptr, lambda_expr_copy);
+		auto rebind_result = MaybeRebindListReduceLambda(context, binder.GetDecimalWidthLimit(), depth,
+		                                                 function_child_types, bind_lambda_function, bind_lambda_result,
+		                                                 bind_lambda_expression, nullptr, lambda_expr_copy);
 		if (rebind_result.did_rebind) {
 			capture_child_types = std::move(rebind_result.capture_child_types);
 			override_bind_lambda_context = std::move(rebind_result.override_bind_lambda_context);
@@ -468,11 +564,11 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 		}
 	}
 
-	// successfully bound: replace the node with a BoundExpression
+	// successfully bound: keep the bound lambda alongside the other bound children
 	auto alias = args[lambda_expr_idx].GetExpression().GetAlias();
 	bind_lambda_result.expression->SetAlias(alias);
 
-	args[lambda_expr_idx].GetExpressionMutable() = make_uniq<BoundExpression>(std::move(bind_lambda_result.expression));
+	bound_children[lambda_expr_idx] = std::move(bind_lambda_result.expression);
 
 	if (binder.GetBindingMode() == BindingMode::EXTRACT_NAMES) {
 		return BindResult(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
@@ -480,11 +576,7 @@ BindResult ExpressionBinder::BindLambdaFunction(FunctionExpression &function, Sc
 
 	// all children bound successfully
 	// extract the children and types
-	vector<unique_ptr<Expression>> children;
-	for (idx_t i = 0; i < args.size(); i++) {
-		auto &child = BoundExpression::GetExpression(*args[i].GetExpressionMutable());
-		children.push_back(std::move(child));
-	}
+	auto children = std::move(bound_children);
 
 	// capture the (lambda) columns
 	auto &bound_lambda_expr = children[lambda_expr_idx]->Cast<BoundLambdaExpression>();
@@ -568,6 +660,11 @@ optional_ptr<CatalogEntry> ExpressionBinder::GetCatalogEntry(const Identifier &c
                                                              const EntryLookupInfo &lookup_info,
                                                              OnEntryNotFound on_entry_not_found) {
 	return binder.GetCatalogEntry(catalog, schema, lookup_info, on_entry_not_found);
+}
+
+optional_ptr<CatalogEntry> ExpressionBinder::GetCatalogEntry(const EntryLookupInfo &lookup_info,
+                                                             OnEntryNotFound on_entry_not_found) {
+	return binder.GetCatalogEntry(lookup_info, on_entry_not_found);
 }
 
 } // namespace duckdb

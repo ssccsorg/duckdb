@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/deque.hpp"
 #include "duckdb/common/enums/operator_result_type.hpp"
@@ -20,6 +19,7 @@
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/execution/progress_data.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/sharded_counter.hpp"
 
 namespace duckdb {
 
@@ -31,6 +31,10 @@ class PipelineExecutor;
 class PhysicalOperator;
 
 enum class PipelineBroadcastExchangeCompletionMode : uint8_t { STOP_WHEN_UNCONSUMED, RUN_TO_COMPLETION };
+//! THROTTLE_PRODUCER blocks the producer while the consumers cannot keep up. BUFFER_ALL never blocks the producer and
+//! buffers the rows instead (spilling to disk if required) - required when the consumer of the exchange cannot run
+//! until the producer is done, e.g. because its pipeline depends on a pipeline that the producer feeds
+enum class PipelineBroadcastExchangeBufferMode { THROTTLE_PRODUCER, BUFFER_ALL };
 enum class PipelineBroadcastExchangeOrderMode : uint8_t { UNORDERED, SEQUENTIAL, BATCH_INDEX };
 enum class PipelineBroadcastExchangeLocalMode : uint8_t { DIRECT_ONLY, BUFFERED };
 enum class PipelineBroadcastExchangeDirectPushState : uint8_t { NOT_STARTED, RESUMING, ACTIVE, FINISHED };
@@ -56,6 +60,7 @@ public:
 
 private:
 	friend class PipelineBroadcastExchange;
+	PipelineExecutor &GetOrCreateDirectExecutor(idx_t index);
 	SinkResultType Push(DataChunk &chunk, const SourcePartitionInfo &partition_info,
 	                    const InterruptState &interrupt_state);
 	SinkNextBatchType NextBatch(const SourcePartitionInfo &partition_info, const InterruptState &interrupt_state);
@@ -68,6 +73,8 @@ private:
 	OperatorPartitionData GetSourcePartitionData(const SourcePartitionInfo &partition_info) const;
 	optional_idx GetSourceMinBatchIndex(const SourcePartitionInfo &partition_info) const;
 
+	ClientContext &context;
+	vector<reference<Pipeline>> direct_pipeline_refs;
 	vector<unique_ptr<PipelineExecutor>> direct_executors;
 	vector<unique_ptr<DataChunk>> direct_input_chunks;
 	idx_t direct_idx = 0;
@@ -84,9 +91,10 @@ class PipelineBroadcastExchange {
 	friend class PipelineBroadcastExchangeLocalState;
 
 public:
-	PipelineBroadcastExchange(ClientContext &context, vector<LogicalType> types_p,
-	                          PipelineBroadcastExchangeCompletionMode completion_mode_p,
-	                          OrderPreservationType source_order_p, bool use_batch_index_p);
+	PipelineBroadcastExchange(
+	    ClientContext &context, vector<LogicalType> types_p, PipelineBroadcastExchangeCompletionMode completion_mode_p,
+	    OrderPreservationType source_order_p, bool use_batch_index_p,
+	    PipelineBroadcastExchangeBufferMode buffer_mode_p = PipelineBroadcastExchangeBufferMode::THROTTLE_PRODUCER);
 
 	const vector<LogicalType> &Types() const {
 		return types;
@@ -119,6 +127,8 @@ public:
 	vector<reference<Pipeline>> GetProducerPipelines() const;
 	void SelectBufferedConsumer(idx_t consumer_idx, PipelineBroadcastExchangeScanMode scan_mode);
 	void SelectMaterializedConsumer(idx_t consumer_idx);
+	//! Converts an already registered buffered consumer to a materialized one, before execution starts.
+	void DemoteBufferedConsumerToMaterialized(idx_t consumer_idx);
 	void ResetConsumerRegistrations();
 	void Reset();
 	void SetLogOperator(const PhysicalOperator &op);
@@ -267,6 +277,7 @@ private:
 	ClientContext &context;
 	vector<LogicalType> types;
 	PipelineBroadcastExchangeCompletionMode completion_mode;
+	PipelineBroadcastExchangeBufferMode buffer_mode;
 	PipelineBroadcastExchangeOrderMode order_mode;
 	OrderPreservationType source_order;
 	idx_t max_threads;
@@ -285,8 +296,8 @@ private:
 	AppendReservationState append_reservation_state DUCKDB_GUARDED_BY(lock) = AppendReservationState::IDLE;
 	idx_t active_consumers = 0;
 	bool has_batch_scan_consumer DUCKDB_GUARDED_BY(lock) = false;
-	atomic<idx_t> produced_rows {0};
-	ProducerState producer_state = ProducerState::ACTIVE;
+	ShardedCounter produced_rows;
+	ProducerState producer_state DUCKDB_GUARDED_BY(lock) = ProducerState::ACTIVE;
 	WatermarkState watermark_state = WatermarkState::BELOW_HIGH_WATERMARK;
 	optional_ptr<const PhysicalOperator> log_operator;
 };

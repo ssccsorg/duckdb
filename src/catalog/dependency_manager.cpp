@@ -1,4 +1,6 @@
 #include "duckdb/catalog/dependency_manager.hpp"
+#include "duckdb/common/exception/transaction_exception.hpp"
+#include "duckdb/transaction/transaction_data.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
@@ -82,13 +84,7 @@ vector<Identifier> DependencyManager::GetSchemaPath(const CatalogEntry &entry) {
 	} else {
 		schema = entry.ParentSchema();
 	}
-	vector<Identifier> path;
-	while (schema) {
-		path.push_back(schema->name);
-		schema = schema->GetParentSchema().get();
-	}
-	std::reverse(path.begin(), path.end());
-	return path;
+	return schema ? schema->GetSchemaPath() : vector<Identifier>();
 }
 
 MangledEntryName DependencyManager::MangleName(const CatalogEntryInfo &info) {
@@ -262,7 +258,9 @@ void DependencyManager::CreateDependency(CatalogTransaction transaction, Depende
 	auto subject_entry = LookupEntry(transaction, info.subject.entry);
 	info.subject.oid = subject_entry ? subject_entry->oid : optional_idx();
 	if (!subject_entry) {
-		throw InternalException("Couldn't locate entry: '%s'", CatalogEntryInfoToString(info.subject.entry));
+		// a connection that shares the transaction dropped or renamed the entry in the meantime
+		throw TransactionException("Catalog write-write conflict: could not locate entry '%s'",
+		                           CatalogEntryInfoToString(info.subject.entry));
 	}
 
 	DependencyCatalogSet subjects(Subjects(), info.dependent.entry);
@@ -318,7 +316,7 @@ void DependencyManager::CreateDependencies(CatalogTransaction transaction, const
 	// backward compatibility for indexes: they differed from the default and were actually never blocking, so correct
 	// that legacy placeholder value for them specifically, for storage files that were written before we started
 	// serializing flags
-	static const DependencyDependentFlags legacy_marker = DependencyDependentFlags().SetBlocking();
+	const auto legacy_marker = DependencyDependentFlags().SetBlocking();
 	for (auto &dependency : dependencies.Set()) {
 		auto flags = dependency.flags;
 		if (object.type == CatalogType::INDEX_ENTRY && flags == legacy_marker) {
@@ -363,22 +361,15 @@ CatalogEntryInfo DependencyManager::GetLookupProperties(const CatalogEntry &entr
 		return CatalogEntryInfo {entry.type, GetSchemaPath(entry), entry.name,
 		                         trigger.base_table->GetQualifiedName().Name()};
 	}
-	return CatalogEntryInfo {entry.type, GetSchemaPath(entry), entry.name};
+	return CatalogEntryInfo {entry.type, GetSchemaPath(entry), entry.name, Identifier()};
 }
 
 optional_ptr<SchemaCatalogEntry> DependencyManager::NavigateSchemaPath(CatalogTransaction transaction,
                                                                        const vector<Identifier> &schema_path) {
-	optional_ptr<SchemaCatalogEntry> schema;
-	reference<CatalogSet> current = catalog.GetSchemaCatalogSet();
-	for (auto &component : schema_path) {
-		auto entry = current.get().GetEntry(transaction, component);
-		if (!entry) {
-			return nullptr;
-		}
-		schema = entry->Cast<SchemaCatalogEntry>();
-		current = schema->Cast<DuckSchemaEntry>().GetCatalogSet(CatalogType::SCHEMA_ENTRY);
+	if (schema_path.empty()) {
+		return nullptr;
 	}
-	return schema;
+	return catalog.GetSchema(transaction, schema_path, OnEntryNotFound::RETURN_NULL);
 }
 
 optional_ptr<CatalogEntry> DependencyManager::LookupEntry(CatalogTransaction transaction,
@@ -439,7 +430,7 @@ void DependencyManager::CleanupDependencies(CatalogTransaction transaction, Cata
 	}
 }
 
-static string EntryToString(CatalogEntryInfo &info) {
+static string EntryToString(const CatalogEntryInfo &info) {
 	auto type = info.type;
 	switch (type) {
 	case CatalogType::TABLE_ENTRY: {
@@ -505,13 +496,33 @@ static string EntryToString(CatalogEntryInfo &info) {
 	};
 }
 
+static string DependencyToString(const CatalogEntryInfo &subject, const CatalogEntryInfo &dependent) {
+	return StringUtil::Format("%s depends on %s.\n", EntryToString(dependent), EntryToString(subject));
+}
+
+static string DropErrorToString(const Identifier &name, const string &dependents) {
+	return StringUtil::Format("Cannot drop entry %s because there are entries that depend on it.\n%s"
+	                          "Use DROP...CASCADE to drop all dependents.",
+	                          name, dependents);
+}
+
+string DependencyManager::FormatDropError(const CatalogEntry &object,
+                                          const vector<reference<CatalogEntry>> &dependents) {
+	auto subject = GetLookupProperties(object);
+	string result;
+	for (auto &dependent : dependents) {
+		result += DependencyToString(subject, GetLookupProperties(dependent));
+	}
+	return DropErrorToString(object.name, result);
+}
+
 string DependencyManager::CollectDependents(CatalogTransaction transaction, catalog_entry_set_t &entries,
                                             CatalogEntryInfo &info) {
 	string result;
 	for (auto &entry : entries) {
 		D_ASSERT(!IsSystemEntry(entry.get()));
 		auto other_info = GetLookupProperties(entry);
-		result += StringUtil::Format("%s depends on %s.\n", EntryToString(other_info), EntryToString(info));
+		result += DependencyToString(info, other_info);
 		catalog_entry_set_t entry_dependents;
 		ScanDependents(transaction, other_info, [&](DependencyEntry &dep) {
 			auto child = LookupEntry(transaction, dep);
@@ -529,7 +540,8 @@ string DependencyManager::CollectDependents(CatalogTransaction transaction, cata
 	return result;
 }
 
-void DependencyManager::VerifyExistence(CatalogTransaction transaction, DependencyEntry &object) {
+void DependencyManager::VerifyExistence(CatalogTransaction transaction, CatalogTransaction snapshot_transaction,
+                                        DependencyEntry &object) {
 	auto &subject = object.Subject();
 
 	CatalogEntryInfo info;
@@ -563,12 +575,23 @@ void DependencyManager::VerifyExistence(CatalogTransaction transaction, Dependen
 	if (!subject.flags.IsOwnership() && subject.oid.IsValid() && lookup_result.result &&
 	    lookup_result.result->oid != subject.oid.GetIndex()) {
 		throw DependencyException(
-		    "Could not commit creation of dependency, subject \"%s\" was dropped and re-created by another transaction",
+		    "Could not commit creation of dependency, subject %s was dropped and re-created by another transaction",
 		    object.EntryInfo().name);
+	}
+	// An alter preserves the oid. If the subject changed after this transaction's snapshot, the entry decides
+	// whether the change breaks what the dependent was bound against.
+	if (!subject.flags.IsOwnership() && lookup_result.result &&
+	    lookup_result.result->timestamp >= snapshot_transaction.view.visibility_bound) {
+		auto bound_entry = LookupEntry(snapshot_transaction, info);
+		if (bound_entry && lookup_result.result->InvalidatesDependents(*bound_entry)) {
+			throw DependencyException("Could not commit creation of dependency, subject %s was altered incompatibly "
+			                          "by another transaction",
+			                          object.EntryInfo().name);
+		}
 	}
 }
 
-void DependencyManager::VerifyCommitDrop(CatalogTransaction transaction, transaction_t start_time,
+void DependencyManager::VerifyCommitDrop(CatalogTransaction transaction, VisibilityBound visibility_bound,
                                          CatalogEntry &object) {
 	if (IsSystemEntry(object)) {
 		return;
@@ -576,7 +599,7 @@ void DependencyManager::VerifyCommitDrop(CatalogTransaction transaction, transac
 	auto info = GetLookupProperties(object);
 	ScanDependents(transaction, info, [&](DependencyEntry &dep) {
 		auto dep_committed_at = dep.timestamp.load();
-		if (dep_committed_at > start_time) {
+		if (dep_committed_at >= visibility_bound) {
 			// In the event of a CASCADE, the dependency drop has not committed yet
 			// so we would be halted by the existence of a dependency we are already dropping unless we check the
 			// timestamp
@@ -594,7 +617,7 @@ void DependencyManager::VerifyCommitDrop(CatalogTransaction transaction, transac
 			return;
 		}
 		D_ASSERT(dep.Subject().flags.IsOwnership());
-		if (dep_committed_at > start_time) {
+		if (dep_committed_at >= visibility_bound) {
 			// Same as above, objects that are owned by the object that is being dropped will be dropped as part of this
 			// transaction. Only objects that were introduced by other transactions, that this transaction could not
 			// see, should cause this error:
@@ -632,11 +655,8 @@ catalog_entry_set_t DependencyManager::CheckDropDependencies(CatalogTransaction 
 		}
 	});
 	if (!blocking_dependents.empty()) {
-		string error_string =
-		    StringUtil::Format("Cannot drop entry %s because there are entries that depend on it.\n", object.name);
-		error_string += CollectDependents(transaction, blocking_dependents, info);
-		error_string += "Use DROP...CASCADE to drop all dependents.";
-		throw DependencyException(error_string);
+		throw DependencyException(
+		    DropErrorToString(object.name, CollectDependents(transaction, blocking_dependents, info)));
 	}
 
 	// Look through all the entries that 'object' depends on
@@ -670,21 +690,19 @@ void DependencyManager::DropObject(CatalogTransaction transaction, CatalogEntry 
 
 void DependencyManager::ReorderEntries(catalog_entry_vector_t &entries, ClientContext &context) {
 	auto transaction = catalog.GetCatalogTransaction(context);
-	// Read all the entries visible to this snapshot
-	ReorderEntries(entries, transaction);
+	// Read all the entries visible to this snapshot. Internal entries are not exported
+	ReorderEntries(entries, transaction, false);
 }
 
-void DependencyManager::ReorderEntries(catalog_entry_vector_t &entries) {
-	// Read all committed entries
-	CatalogTransaction transaction(catalog.GetDatabase(), TRANSACTION_ID_START - 1, TRANSACTION_ID_START - 1);
-	ReorderEntries(entries, transaction);
+void DependencyManager::ReorderEntries(catalog_entry_vector_t &entries, VisibilityBound bound) {
+	// Read the entries committed below the checkpoint's bound. A checkpoint writes internal entries too
+	CatalogTransaction transaction(catalog.GetDatabase(), MAX_TRANSACTION_ID, bound);
+	ReorderEntries(entries, transaction, true);
 }
 
 void DependencyManager::ReorderEntry(CatalogTransaction transaction, CatalogEntry &entry, catalog_entry_set_t &visited,
-                                     catalog_entry_vector_t &order) {
+                                     catalog_entry_vector_t &order, bool allow_internal) {
 	auto &catalog_entry = *LookupEntry(transaction, entry);
-	// We use this in CheckpointManager, it has the highest commit ID, allowing us to read any committed data
-	bool allow_internal = transaction.start_time == TRANSACTION_ID_START - 1;
 	if (visited.count(catalog_entry) || (!allow_internal && catalog_entry.internal)) {
 		// Already seen and ordered appropriately
 		return;
@@ -695,7 +713,7 @@ void DependencyManager::ReorderEntry(CatalogTransaction transaction, CatalogEntr
 	auto info = GetLookupProperties(entry);
 	ScanSubjects(transaction, info, [&](DependencyEntry &dep) { dependents.push_back(dep); });
 	for (auto &dep : dependents) {
-		ReorderEntry(transaction, dep, visited, order);
+		ReorderEntry(transaction, dep, visited, order, allow_internal);
 	}
 
 	// Then write the entry
@@ -703,11 +721,12 @@ void DependencyManager::ReorderEntry(CatalogTransaction transaction, CatalogEntr
 	order.push_back(catalog_entry);
 }
 
-void DependencyManager::ReorderEntries(catalog_entry_vector_t &entries, CatalogTransaction transaction) {
+void DependencyManager::ReorderEntries(catalog_entry_vector_t &entries, CatalogTransaction transaction,
+                                       bool allow_internal) {
 	catalog_entry_vector_t reordered;
 	catalog_entry_set_t visited;
 	for (auto &entry : entries) {
-		ReorderEntry(transaction, entry, visited, reordered);
+		ReorderEntry(transaction, entry, visited, reordered, allow_internal);
 	}
 	// If this would fail, that means there are more entries that we somehow reached through the dependency manager
 	// but those entries should not actually be visible to this transaction

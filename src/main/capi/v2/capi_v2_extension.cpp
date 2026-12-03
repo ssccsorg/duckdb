@@ -9,8 +9,9 @@ namespace duckdb {
 //! State kept while a V2 C API extension initializes. This object IS the token handed to the extension as its
 //! duckdb_v2_extension_handle, and the one get_api takes back.
 struct DuckDBExtensionLoadStateV2 {
-	DuckDBExtensionLoadStateV2(DatabaseInstance &db, const ExtensionInitResult &init_result)
-	    : db(db), init_result(init_result) {
+	DuckDBExtensionLoadStateV2(DatabaseInstance &db, const ExtensionInitResult &init_result,
+	                           const string &extension_name)
+	    : db(db), init_result(init_result), loader(db, extension_name) {
 	}
 
 	static DuckDBExtensionLoadStateV2 &Get(duckdb_v2_extension_handle handle) {
@@ -30,8 +31,12 @@ struct DuckDBExtensionLoadStateV2 {
 	DatabaseInstance &db;
 	const ExtensionInitResult &init_result;
 
+	//! Registers catalog entries (functions, types) on the extension's behalf, resolved from the handle via
+	//! capiv2::GetExtensionLoader. Lives only as long as this state: the load.
+	ExtensionLoader loader;
+
 	//! The function pointer struct handed to the extension. The extension is expected to copy it during initialization
-	duckdb_ext_api_v2 api_struct;
+	duckdb_ext_api_v2 api_struct = {};
 	//! Whether the extension fetched the API struct. A loadable extension that did not has an all-null vtable
 	bool api_requested = false;
 
@@ -45,7 +50,7 @@ namespace {
 //! context to lend (startup, static linking, autoloading). Rolls back unless the load finished.
 class CAPIV2LoadScope {
 public:
-	explicit CAPIV2LoadScope(DatabaseInstance &db) : con(db) {
+	explicit CAPIV2LoadScope(DatabaseInstance &db) : con(Connection::CreateInternal(db)) {
 		con.BeginTransaction();
 	}
 
@@ -80,7 +85,7 @@ private:
 
 //! Called by the extension to get a pointer to the correctly versioned extension C API struct. Runs directly under the
 //! extension's call frame, so it reports failure through the load state rather than throwing.
-const void *ExtensionGetAPIV2(duckdb_v2_extension_handle handle, const char *version) {
+const void *ExtensionGetAPIV2(duckdb_v2_extension_handle handle, const char *version, idx_t version_length) {
 	if (!handle) {
 		return nullptr;
 	}
@@ -89,7 +94,7 @@ const void *ExtensionGetAPIV2(duckdb_v2_extension_handle handle, const char *ver
 		// C_STRUCT_UNSTABLE extensions are tied 1:1 to a DuckDB version, so they always receive the whole struct and
 		// the version they report is a build tag rather than a semver.
 		if (load_state.init_result.abi_type == ExtensionABIType::C_STRUCT) {
-			string version_string = version ? version : "";
+			string version_string = version ? string(version, version_length) : string();
 			idx_t major, minor, patch;
 			const auto parsed = VersioningUtils::ParseSemver(version_string, major, minor, patch);
 			if (!parsed || major != DUCKDB_EXTENSION_API_V2_VERSION_MAJOR ||
@@ -125,7 +130,8 @@ void CallEntrypoint(DuckDBExtensionLoadStateV2 &load_state, const string &extens
 	::duckdb_v2_extension_input input;
 	input.get_api = statically_linked ? nullptr : ExtensionGetAPIV2;
 	input.extension = load_state.ToCStruct();
-	input.context = capiv2::Convert(&context);
+	capiv2::CV2CallbackContext callback_context(context);
+	input.context = capiv2::Convert(&callback_context);
 	input.err = &err_handle;
 
 	(*init_fun)(&input);
@@ -161,10 +167,18 @@ void CallEntrypoint(DuckDBExtensionLoadStateV2 &load_state, const string &extens
 
 } // namespace
 
+namespace capiv2 {
+
+auto GetExtensionLoader(duckdb_v2_extension_handle handle) -> ExtensionLoader & {
+	return DuckDBExtensionLoadStateV2::Get(handle).loader;
+}
+
+} // namespace capiv2
+
 void InvokeCAPIV2Entrypoint(DatabaseInstance &db, const ExtensionInitResult &init_result, const string &extension_name,
                             ext_init_c_api_v2_fun_t init_fun, optional_ptr<ClientContext> context,
                             bool statically_linked) {
-	DuckDBExtensionLoadStateV2 load_state(db, init_result);
+	DuckDBExtensionLoadStateV2 load_state(db, init_result, extension_name);
 
 	// A context is only usable here if a transaction is already running on it, which is the case when loading through
 	// LOAD. Otherwise open one of our own, matching what a V1 extension does when it connects in its glue code.

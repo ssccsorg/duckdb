@@ -1,13 +1,14 @@
 #include "duckdb/execution/operator/persistent/physical_insert.hpp"
+#include "duckdb/catalog/catalog.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/conflict_manager.hpp"
+#include "duckdb/common/types/constraint_conflict_info.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/operator/persistent/collection_merger.hpp"
 #include "duckdb/execution/row_id_deduplicator.hpp"
-#include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/base_pipeline_event.hpp"
@@ -117,12 +118,16 @@ unique_ptr<GlobalSinkState> PhysicalInsert::GetGlobalSinkState(ClientContext &co
 		// CREATE TABLE AS
 		D_ASSERT(!insert_table);
 		auto &catalog = schema->catalog;
-		table = &catalog.CreateTable(catalog.GetCatalogTransaction(context), *schema.get_mutable(), *info)
-		             ->Cast<DuckTableEntry>();
+		auto created_table = catalog.CreateTable(catalog.GetCatalogTransaction(context), *schema, *info);
+		if (!created_table) {
+			// a connection that shares the transaction created the table after the statement was bound
+			throw TransactionException("Catalog write-write conflict on create with %s", info->Base().GetTableName());
+		}
+		table = &created_table->Cast<DuckTableEntry>();
 	} else {
 		D_ASSERT(insert_table);
 		D_ASSERT(insert_table->IsDuckTable());
-		table = insert_table.get_mutable();
+		table = insert_table;
 	}
 	auto result = make_uniq<InsertGlobalState>(context, GetTypes(), *table);
 	return std::move(result);
@@ -286,7 +291,7 @@ static idx_t PerformOnConflictAction(InsertLocalState &lstate, InsertGlobalState
 		data_table.Delete(delete_state, context.client, table, row_ids, update_chunk.size());
 	} else {
 		auto &local_storage = LocalStorage::Get(context.client, data_table.db);
-		local_storage.Delete(data_table, table, row_ids, update_chunk.size());
+		local_storage.Delete(context.client.GetContext(), data_table, table, row_ids, update_chunk.size());
 	}
 
 	if (!op.parallel && op.return_chunk) {
@@ -354,7 +359,7 @@ static void PrepareSortKeys(DataChunk &input, unordered_map<column_t, unique_ptr
 }
 
 static map<idx_t, vector<idx_t>> CheckDistinctness(DataChunk &input, ConflictInfo &info,
-                                                   reference_set_t<Index> &matched_indexes) {
+                                                   const vector<unordered_set<column_t>> &matched_index_columns) {
 	map<idx_t, vector<idx_t>> conflicts;
 	unordered_map<idx_t, unique_ptr<Vector>> sort_keys;
 	//! Register which rows have already caused a conflict
@@ -362,8 +367,7 @@ static map<idx_t, vector<idx_t>> CheckDistinctness(DataChunk &input, ConflictInf
 
 	auto &column_ids = info.column_ids;
 	if (column_ids.empty()) {
-		for (auto index : matched_indexes) {
-			auto &index_column_ids = index.get().GetColumnIdSet();
+		for (const auto &index_column_ids : matched_index_columns) {
 			PrepareSortKeys(input, sort_keys, index_column_ids);
 			vector<reference<Vector>> columns;
 			for (auto &idx : index_column_ids) {
@@ -417,9 +421,9 @@ static void VerifyOnConflictCondition(ExecutionContext &context, DataChunk &comb
 		throw InternalException("VerifyAppendConstraints was expected to throw but didn't");
 	}
 
-	auto &indexes = local_storage.GetIndexes(context.client, data_table);
+	auto &indexes = local_storage.GetIndexes(context.client.GetContext(), data_table);
 	auto storage = local_storage.GetStorage(data_table);
-	data_table.VerifyUniqueIndexes(indexes, storage, tuples, nullptr);
+	indexes.VerifyUniqueIndexes(storage ? &storage->GetDeleteIndexes() : nullptr, tuples, nullptr);
 	throw InternalException("VerifyUniqueIndexes was expected to throw but didn't");
 }
 
@@ -440,8 +444,8 @@ static idx_t HandleInsertConflicts(DuckTableEntry &table, ExecutionContext &cont
 		auto &constraint_state = lstate.GetConstraintState(data_table, table);
 		data_table.VerifyAppendConstraints(constraint_state, context.client, tuples, storage, &conflict_manager);
 	} else {
-		auto &indexes = local_storage.GetIndexes(context.client, data_table);
-		data_table.VerifyUniqueIndexes(indexes, storage, tuples, &conflict_manager);
+		auto &indexes = local_storage.GetIndexes(context.client.GetContext(), data_table);
+		indexes.VerifyUniqueIndexes(storage ? &storage->GetDeleteIndexes() : nullptr, tuples, &conflict_manager);
 	}
 
 	if (!conflict_manager.HasConflicts()) {
@@ -468,7 +472,7 @@ static idx_t HandleInsertConflicts(DuckTableEntry &table, ExecutionContext &cont
 		// We scan the existing table for the conflicting tuples, if we
 		// need them for the conditions, or SET expressions.
 		scan_chunk.Initialize(context.client, types_to_fetch);
-		fetch_state = make_uniq<ColumnFetchState>();
+		fetch_state = make_uniq<ColumnFetchState>(context.client);
 
 		if (GLOBAL) {
 			auto &transaction = DuckTransaction::Get(context.client, table.catalog);
@@ -524,34 +528,21 @@ idx_t PhysicalInsert::OnConflictHandling(DuckTableEntry &table, ExecutionContext
 	}
 
 	ConflictInfo conflict_info(conflict_target);
-	reference_set_t<Index> matching_indexes;
+	vector<unordered_set<column_t>> matching_index_columns;
 
 	if (conflict_info.column_ids.empty()) {
-		auto &global_indexes = data_table.GetDataTableInfo()->GetIndexes();
+		const auto &global_indexes = data_table.GetDataTableInfo()->GetIndexes();
 		// We care about every index that applies to the table if no ON CONFLICT (...) target is given
-		for (auto &index : global_indexes.Indexes()) {
-			if (!index.IsUnique()) {
-				continue;
-			}
-			D_ASSERT(index.IsBound());
-			if (conflict_info.ConflictTargetMatches(index)) {
-				matching_indexes.insert(index);
-			}
-		}
-		auto &local_indexes = local_storage.GetIndexes(context.client, data_table);
-		for (auto &index : local_indexes.Indexes()) {
-			if (!index.IsUnique()) {
-				continue;
-			}
-			D_ASSERT(index.IsBound());
-			if (conflict_info.ConflictTargetMatches(index)) {
-				auto &bound_index = index.Cast<BoundIndex>();
-				matching_indexes.insert(bound_index);
-			}
+		matching_index_columns = global_indexes.GetConflictTargetColumns(conflict_info);
+
+		const auto &local_indexes = local_storage.GetIndexes(context.client.GetContext(), data_table);
+		auto local_index_columns = local_indexes.GetConflictTargetColumns(conflict_info);
+		for (auto &column_set : local_index_columns) {
+			matching_index_columns.push_back(std::move(column_set));
 		}
 	}
 
-	auto inner_conflicts = CheckDistinctness(insert_chunk, conflict_info, matching_indexes);
+	auto inner_conflicts = CheckDistinctness(insert_chunk, conflict_info, matching_index_columns);
 	idx_t count = insert_chunk.size();
 	if (!inner_conflicts.empty()) {
 		// We have at least one inner conflict to filter out.
@@ -644,9 +635,10 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 	auto &data_table = gstate.table.GetStorage();
 	if (!lstate.collection_index.IsValid()) {
 		lock_guard<mutex> l(gstate.lock);
-		lstate.optimistic_writer = make_uniq<OptimisticDataWriter>(context.client, data_table);
+		lstate.optimistic_writer = make_uniq<OptimisticDataWriter>(data_table);
 		// Create the local row group collection.
-		auto optimistic_collection = lstate.optimistic_writer->CreateCollection(storage, insert_types);
+		auto optimistic_collection =
+		    lstate.optimistic_writer->CreateCollection(context.client.GetContext(), storage, insert_types);
 		auto &collection = *optimistic_collection->collection;
 		collection.InitializeEmpty();
 		collection.InitializeAppend(lstate.local_append_state);
@@ -662,7 +654,8 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 	auto &collection = *optimistic_collection.collection;
 	auto flushed_row_group_idx = collection.Append(insert_chunk, lstate.local_append_state);
 	if (flushed_row_group_idx.IsValid()) {
-		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection, flushed_row_group_idx.GetIndex());
+		lstate.optimistic_writer->WriteNewRowGroup(context.client.GetContext(), optimistic_collection,
+		                                           flushed_row_group_idx.GetIndex());
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -683,13 +676,20 @@ SinkCombineResultType PhysicalInsert::Combine(ExecutionContext &context, Operato
 	const idx_t row_group_size = storage.GetRowGroupSize();
 
 	// parallel append: finalize the append
-	TransactionData tdata(0, 0);
+	// the transaction id keeps the rows invisible to other transactions until the commit
+	TransactionData tdata(DuckTransaction::Get(context.client, table.catalog));
 	auto &data_table = gstate.table.GetStorage();
 	auto &optimistic_collection = data_table.GetOptimisticCollection(context.client, lstate.collection_index);
 	auto &collection = *optimistic_collection.collection;
 	collection.FinalizeAppend(tdata, lstate.local_append_state);
 
 	const auto append_count = collection.GetTotalRows();
+
+	if (append_count >= row_group_size) {
+		// flush thread-local optimistic data
+		lstate.optimistic_writer->WriteUnflushedRowGroups(context.client.GetContext(), optimistic_collection);
+		lstate.optimistic_writer->FinalFlush(context.client.GetContext());
+	}
 
 	lock_guard<mutex> lock(gstate.lock);
 	gstate.insert_count += append_count;
@@ -700,7 +700,7 @@ SinkCombineResultType PhysicalInsert::Combine(ExecutionContext &context, Operato
 		// we have written rows to disk optimistically - merge directly into the transaction-local storage
 		gstate.table.GetStorage().LocalMerge(context.client, gstate.table, optimistic_collection);
 		auto &optimistic_writer = gstate.table.GetStorage().GetOptimisticWriter(context.client);
-		optimistic_writer.Merge(*lstate.optimistic_writer);
+		optimistic_writer.Merge(context.client.GetContext(), *lstate.optimistic_writer);
 	}
 
 	return SinkCombineResultType::FINISHED;
@@ -742,7 +742,7 @@ public:
 		auto &data_table = table.GetStorage();
 		vector<shared_ptr<Task>> tasks;
 		for (idx_t i = 0; i < mergers.size(); i++) {
-			writers.push_back(make_uniq<OptimisticDataWriter>(context, data_table));
+			writers.push_back(make_uniq<OptimisticDataWriter>(data_table));
 			tasks.push_back(make_uniq<MergeCollectionsTask>(context, shared_from_this(), *mergers[i], *writers[i],
 			                                                merged_collections[i], op));
 		}
@@ -757,9 +757,9 @@ public:
 			auto &collection = data_table.GetOptimisticCollection(context, merged_collections[i]);
 			data_table.LocalMerge(context, table, collection);
 			data_table.ResetOptimisticCollection(context, merged_collections[i]);
-			optimistic_writer.Merge(*writers[i]);
+			optimistic_writer.Merge(context.GetContext(), *writers[i]);
 		}
-		optimistic_writer.FinalFlush();
+		optimistic_writer.FinalFlush(context.GetContext());
 	}
 
 private:
@@ -810,6 +810,7 @@ SinkFinalizeType PhysicalInsert::Finalize(Pipeline &pipeline, Event &event, Clie
 		current_rows += data_table.GetOptimisticCollection(context, collection_index).collection->GetTotalRows();
 		if (current_rows >= row_group_size) {
 			mergers.push_back(std::move(current_merger));
+			current_merger.reset();
 			current_rows = 0;
 		}
 	}
@@ -829,19 +830,30 @@ SinkFinalizeType PhysicalInsert::Finalize(Pipeline &pipeline, Event &event, Clie
 //===--------------------------------------------------------------------===//
 class InsertSourceState : public GlobalSourceState {
 public:
-	explicit InsertSourceState(const PhysicalInsert &op) {
+	explicit InsertSourceState(const PhysicalInsert &op) : total_rows(1), rows_scanned(0) {
 		if (op.return_chunk) {
 			D_ASSERT(op.sink_state);
 			auto &g = op.sink_state->Cast<InsertGlobalState>();
 			g.return_collection.InitializeScan(scan_state);
+			total_rows = g.return_collection.Count();
 		}
 	}
 
 	ColumnDataScanState scan_state;
+	idx_t total_rows;
+	atomic<idx_t> rows_scanned;
 };
 
 unique_ptr<GlobalSourceState> PhysicalInsert::GetGlobalSourceState(ClientContext &context) const {
 	return make_uniq<InsertSourceState>(*this);
+}
+
+ProgressData PhysicalInsert::GetProgress(ClientContext &context, GlobalSourceState &gstate) const {
+	auto &state = gstate.Cast<InsertSourceState>();
+	ProgressData progress;
+	progress.total = double(MaxValue<idx_t>(state.total_rows, 1));
+	progress.done = state.total_rows == 0 ? 1.0 : double(state.rows_scanned.load(std::memory_order_relaxed));
+	return progress;
 }
 
 SourceResultType PhysicalInsert::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
@@ -850,10 +862,12 @@ SourceResultType PhysicalInsert::GetDataInternal(ExecutionContext &context, Data
 	auto &insert_gstate = sink_state->Cast<InsertGlobalState>();
 	if (!return_chunk) {
 		chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(insert_gstate.insert_count)));
+		state.rows_scanned.store(1, std::memory_order_relaxed);
 		return SourceResultType::FINISHED;
 	}
 
 	insert_gstate.return_collection.Scan(state.scan_state, chunk);
+	state.rows_scanned.fetch_add(chunk.size(), std::memory_order_relaxed);
 	return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
 }
 

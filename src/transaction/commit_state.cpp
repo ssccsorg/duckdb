@@ -1,8 +1,10 @@
 #include "duckdb/transaction/commit_state.hpp"
+#include "duckdb/transaction/transaction_data.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
+#include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/dependency/dependency_entry.hpp"
@@ -23,6 +25,7 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/main/attached_database.hpp"
 
 namespace duckdb {
 
@@ -36,11 +39,31 @@ void CommitDropState::DropBlock(block_id_t block_id) {
 	dropped_block_ids.push_back(block_id);
 }
 
-void CommitDropState::RemoveIndex(TableIndexList &indexes, Identifier name) {
-	pending_index_removals.push_back(PendingIndexRemoval {indexes, std::move(name)});
+void CommitDropState::RemoveIndex(TableIndexList &indexes, idx_t index_oid) {
+	pending_index_removals.push_back(PendingIndexRemoval {indexes, index_oid});
+}
+
+void CommitDropState::DropTable(shared_ptr<DataTable> table) {
+	dropped_tables.push_back(std::move(table));
+}
+
+void CommitDropState::FreeTables(const vector<shared_ptr<DataTable>> &tables) {
+	for (auto &table : tables) {
+		table->CommitDropTable(*this);
+	}
+}
+
+void CommitDropState::FinalizeCommit(DuckTransactionManager &transaction_manager) {
+	// a running checkpoint started before the drop and may still write the tables: it frees them after its header
+	if (!transaction_manager.DeferDroppedTables(dropped_tables)) {
+		FreeTables(dropped_tables);
+	}
+	dropped_tables.clear();
+	FinalizeCommit();
 }
 
 void CommitDropState::FinalizeCommit() {
+	D_ASSERT(dropped_tables.empty());
 	if (block_manager) {
 		for (auto block_id : dropped_block_ids) {
 			block_manager->MarkBlockAsModified(block_id);
@@ -50,28 +73,28 @@ void CommitDropState::FinalizeCommit() {
 	D_ASSERT(block_manager || dropped_block_ids.empty());
 
 	for (auto &removal : pending_index_removals) {
-		removal.indexes.get().RemoveIndex(removal.name);
+		removal.indexes.get().RemoveIndex(removal.index_oid);
 	}
 	dropped_block_ids.clear();
 	pending_index_removals.clear();
 }
 
 bool CommitDropState::Empty() const {
-	return dropped_block_ids.empty() && pending_index_removals.empty();
+	return dropped_block_ids.empty() && pending_index_removals.empty() && dropped_tables.empty();
 }
 
 //===--------------------------------------------------------------------===//
 // IndexDataRemover
 //===--------------------------------------------------------------------===//
-IndexDataRemover::IndexDataRemover(DuckTransaction &transaction_p, QueryContext context, IndexRemovalType removal_type)
+IndexDataRemover::IndexDataRemover(DuckTransaction &transaction_p, Context &context, IndexRemovalType removal_type)
     : transaction(transaction_p), context(context), removal_type(removal_type) {
 }
 
-void IndexDataRemover::PushDelete(DeleteInfo &info) {
+bool IndexDataRemover::PushDelete(DeleteInfo &info) {
 	auto &version_table = info.table->GetStorage();
 	if (!version_table.HasIndexes()) {
 		// this table has no indexes: no cleanup to be done
-		return;
+		return false;
 	}
 
 	idx_t count = 0;
@@ -87,6 +110,7 @@ void IndexDataRemover::PushDelete(DeleteInfo &info) {
 		}
 	}
 	Flush(version_table, row_numbers, count);
+	return removal_type == IndexRemovalType::MAIN_INDEX;
 }
 
 void IndexDataRemover::Verify() {
@@ -113,13 +137,13 @@ void IndexDataRemover::Flush(DataTable &table, row_t *row_numbers, idx_t count) 
 	// set up the row identifiers vector
 	Vector row_identifiers(LogicalType::ROW_TYPE, data_ptr_cast(row_numbers), count);
 
-	auto active_checkpoint = transaction.GetTransactionManager().Cast<DuckTransactionManager>().GetActiveCheckpoint();
-	auto checkpoint_id = active_checkpoint == MAX_TRANSACTION_ID ? optional_idx() : active_checkpoint;
+	auto checkpoint_id = transaction.GetTransactionManager().Cast<DuckTransactionManager>().GetActiveCheckpoint();
 	// delete the tuples from all the indexes.
 	// If there is any issue with removal, a FatalException must be thrown since there may be a corruption of
 	// data, hence the transaction cannot be guaranteed.
 	try {
-		table.RemoveFromIndexes(context, row_identifiers, count, removal_type, checkpoint_id);
+		table.RemoveFromIndexes(context, row_identifiers, count, removal_type, checkpoint_id,
+		                        VisibilityBound::Before(transaction.commit_id));
 	} catch (std::exception &ex) {
 		throw FatalException(ErrorData(ex).Message());
 	} catch (...) {
@@ -135,8 +159,9 @@ void IndexDataRemover::Flush(DataTable &table, row_t *row_numbers, idx_t count) 
 CommitState::CommitState(DuckTransaction &transaction_p, transaction_t commit_id,
                          ActiveTransactionState transaction_state, CommitMode commit_mode)
     : transaction(transaction_p), commit_id(commit_id),
-      index_data_remover(transaction, *transaction.context.lock(),
+      index_data_remover(transaction, transaction.manager.GetDB().GetContext(),
                          GetIndexRemovalType(transaction_state, commit_mode)) {
+	D_ASSERT(commit_mode != CommitMode::COMMIT || IsCommitted(commit_id));
 }
 
 IndexRemovalType CommitState::GetIndexRemovalType(ActiveTransactionState transaction_state, CommitMode commit_mode) {
@@ -267,7 +292,7 @@ void CommitState::CommitEntryDrop(CatalogEntry &entry, data_ptr_t dataptr, Commi
 	}
 }
 
-void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info) {
+void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &commit_info) {
 	switch (type) {
 	case UndoFlags::CATALOG_ENTRY: {
 		auto &old_entry = *Load<CatalogEntry *>(data);
@@ -281,7 +306,7 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 			auto &old_storage = old_entry.Cast<DuckTableEntry>().GetStorage();
 			auto &new_storage = new_entry.Cast<DuckTableEntry>().GetStorage();
 			if (!RefersToSameObject(old_storage, new_storage) && old_storage.IsMainTable()) {
-				throw TransactionException("Failed to alter table \"%s\" because the underlying table state was "
+				throw TransactionException("Failed to alter table %s because the underlying table state was "
 				                           "reverted by a concurrent transaction",
 				                           old_entry.name);
 			}
@@ -289,26 +314,74 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 		if (new_entry.type == CatalogType::DEPENDENCY_ENTRY) {
 			auto &dep = new_entry.Cast<DependencyEntry>();
 			if (dep.Side() == DependencyEntryType::SUBJECT) {
-				new_entry.set->VerifyExistenceOfDependency(commit_id, new_entry);
+				new_entry.set->VerifyExistenceOfDependency(commit_id, transaction.view.visibility_bound, new_entry);
 			}
 		} else if (new_entry.type == CatalogType::DELETED_ENTRY && old_entry.set) {
-			old_entry.set->CommitDrop(commit_id, transaction.start_time, old_entry);
+			old_entry.set->CommitDrop(commit_id, transaction.view.visibility_bound, old_entry);
+		} else if (old_entry.set && new_entry.InvalidatesDependents(old_entry)) {
+			// an alter that breaks what dependents rely on must not race a dependency created meanwhile, like a drop
+			old_entry.set->VerifyCommitDrop(commit_id, transaction.view.visibility_bound, old_entry);
 		}
 		// Grab a write lock on the catalog
 		auto &duck_catalog = catalog.Cast<DuckCatalog>();
 		lock_guard<mutex> write_lock(duck_catalog.GetWriteLock());
 		lock_guard<mutex> read_lock(old_entry.set->GetCatalogLock());
+
+		// For a genuine CREATE TRIGGER (not an ALTER propagation), verify that the table version
+		// the trigger was bound against is still current at commit time.  Checking column
+		// existence is insufficient: a concurrent transaction can rename the column and re-add
+		// a new column with the same name, making ColumnExists pass while the trigger is stale.
+		// Instead we compare table entry pointers: any structural change to the table produces a
+		// new CatalogEntry object.  Two orderings need to be handled:
+		//   (A) rename commits before this trigger commits  → bound and current entries differ
+		//   (B) this trigger commits before rename commits  → head entry has a write-write conflict
+		// old_entry.type is TRIGGER_ENTRY only for column-rename propagations (ALTER), which we skip.
+		if (new_entry.type == CatalogType::TRIGGER_ENTRY && old_entry.type != CatalogType::TRIGGER_ENTRY) {
+			auto &trig = new_entry.Cast<TriggerCatalogEntry>();
+			if (!trig.columns.empty()) {
+				auto &table_set = trig.schema.Cast<DuckSchemaEntry>().GetCatalogSet(CatalogType::TABLE_ENTRY);
+				// Transaction view at bind time (what the trigger saw when it was created).
+				// Use commit_id as the transaction_id so that earlier catalog changes in this
+				// same transaction (already stamped with commit_id) are visible here.
+				CatalogTransaction bind_txn(duck_catalog.GetDatabase(), commit_id, transaction.view.visibility_bound);
+				// Transaction view at commit time (all changes committed before this commit)
+				CatalogTransaction commit_txn(duck_catalog.GetDatabase(), MAX_TRANSACTION_ID,
+				                              VisibilityBound::Through(commit_id));
+
+				auto bound_table = trig.schema.GetEntry(bind_txn, CatalogType::TABLE_ENTRY, trig.base_table->Table());
+				auto current_table =
+				    trig.schema.GetEntry(commit_txn, CatalogType::TABLE_ENTRY, trig.base_table->Table());
+
+				// Case (A): a concurrent alter was committed while this trigger was binding
+				if (bound_table && current_table && !RefersToSameObject(*bound_table, *current_table)) {
+					throw TransactionException("Catalog write-write conflict on create with %s: "
+					                           "table %s was altered by a concurrent transaction",
+					                           trig.name, trig.base_table->Table());
+				}
+
+				// Case (B): an uncommitted alter is in flight; this trigger would commit first,
+				// leaving the catalog in an inconsistent state once the alter commits.
+				auto head_entry = table_set.GetHeadEntry(trig.base_table->Table());
+				if (head_entry && table_set.HasConflict(commit_txn, head_entry->timestamp) &&
+				    head_entry->type == CatalogType::TABLE_ENTRY && !head_entry->deleted) {
+					throw TransactionException("Catalog write-write conflict on create with %s: "
+					                           "table %s is being altered by a concurrent transaction",
+					                           trig.name, trig.base_table->Table());
+				}
+			}
+		}
+
 		// Set the timestamp of the catalog entry to the given commit_id, marking it as committed
 		CatalogSet::UpdateTimestamp(old_entry.Parent(), commit_id);
 
 		// drop any blocks associated with the catalog entry if possible (e.g. in case of a DROP or ALTER)
-		CommitEntryDrop(old_entry, data + sizeof(CatalogEntry *), info);
+		CommitEntryDrop(old_entry, data + sizeof(CatalogEntry *), commit_info);
 		break;
 	}
 	case UndoFlags::INSERT_TUPLE: {
 		// append:
 		auto info = reinterpret_cast<AppendInfo *>(data);
-		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.transaction_id) {
+		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.GetTransactionId()) {
 			auto &storage = info->table->GetStorage();
 			auto table_name = storage.GetTableName();
 			auto table_modification = storage.TableModification();
@@ -322,20 +395,22 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 	case UndoFlags::DELETE_TUPLE: {
 		// deletion:
 		auto info = reinterpret_cast<DeleteInfo *>(data);
-		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.transaction_id) {
+		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.GetTransactionId()) {
 			auto &storage = info->table->GetStorage();
 			auto table_name = storage.GetTableName();
 			auto table_modification = storage.TableModification();
 			throw TransactionException("Attempting to modify table %s but another transaction has %s this table",
 			                           table_name, table_modification);
 		}
-		CommitDelete(*info);
+		if (CommitDelete(*info, transaction.GetTransactionId())) {
+			commit_info.has_index_deletes = true;
+		}
 		break;
 	}
 	case UndoFlags::UPDATE_TUPLE: {
 		// update:
 		auto info = reinterpret_cast<UpdateInfo *>(data);
-		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.transaction_id) {
+		if (info->table->HasParent() && info->table->Parent().timestamp != transaction.GetTransactionId()) {
 			auto &storage = info->table->GetStorage();
 			auto table_name = storage.GetTableName();
 			auto table_modification = storage.TableModification();
@@ -343,6 +418,11 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 			                           table_name, table_modification);
 		}
 		info->version_number = commit_id;
+		break;
+	}
+	case UndoFlags::UPDATE_ROWS: {
+		auto info = reinterpret_cast<DeleteInfo *>(data);
+		info->version_info->CommitWrite(transaction.GetTransactionId(), commit_id, *info, false);
 		break;
 	}
 	case UndoFlags::ATTACHED_DATABASE:
@@ -354,11 +434,11 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 	}
 }
 
-void CommitState::CommitDelete(DeleteInfo &info) {
+bool CommitState::CommitDelete(DeleteInfo &info, transaction_t old_id) {
 	// mark the tuples as committed
-	info.version_info->CommitDelete(info.vector_idx, commit_id, info);
+	info.version_info->CommitWrite(old_id, commit_id, info, true);
 	// delete from indexes
-	index_data_remover.PushDelete(info);
+	return index_data_remover.PushDelete(info);
 }
 
 void CommitState::RevertCommit(UndoFlags type, data_ptr_t data) {
@@ -384,13 +464,19 @@ void CommitState::RevertCommit(UndoFlags type, data_ptr_t data) {
 		// deletion:
 		auto info = reinterpret_cast<DeleteInfo *>(data);
 		// revert the commit by writing the (uncommitted) transaction_id back into the version info
-		CommitDelete(*info);
+		CommitDelete(*info, transaction.commit_id);
 		break;
 	}
 	case UndoFlags::UPDATE_TUPLE: {
 		// update:
 		auto info = reinterpret_cast<UpdateInfo *>(data);
 		info->version_number = transaction_id;
+		break;
+	}
+	case UndoFlags::UPDATE_ROWS: {
+		auto info = reinterpret_cast<DeleteInfo *>(data);
+		// revert the commit by writing the (uncommitted) transaction_id back into the version info
+		info->version_info->CommitWrite(transaction.commit_id, transaction_id, *info, false);
 		break;
 	}
 	case UndoFlags::ATTACHED_DATABASE:

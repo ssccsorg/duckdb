@@ -6,7 +6,7 @@ statement ok
 SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
 
 statement ok
-PRAGMA explain_output = OPTIMIZED_ONLY
+SET explain_output = 'OPTIMIZED_ONLY'
 
 # these functions live in the catalog, but cannot be called directly
 statement error
@@ -108,7 +108,7 @@ from range(10)
 # and if we see it more than twice we're likely compressing and decompressing twice (once for each ORDER BY)
 # but we can compress once, then do both ORDER BYs, then decompress
 query II
-explain select count(i), count(j) from (select i, j from (select i, j from test order by j offset 1) order by j offset 1)
+explain select sum(i), sum(j) from (select i, j from (select i, j from test order by j offset 1) order by j offset 1)
 ----
 logical_opt	<REGEX>:(.*CAST.*){4}
 
@@ -121,7 +121,7 @@ logical_opt	<REGEX>:(.*CAST.*){3}
 
 # We can't deal with duplicate projections (yet) so this should see 3 compresses instead of 1
 query II
-explain select count(j1), count(j2) from (select j j1, j j2 from (select j from test order by j offset 1) order by j1, j2 offset 1)
+explain select sum(j1), sum(j2) from (select j j1, j j2 from (select j from test order by j offset 1) order by j1, j2 offset 1)
 ----
 logical_opt	<REGEX>:(.*CAST.*){6}
 
@@ -160,9 +160,6 @@ SELECT pk FROM tab3 WHERE col0 IN (SELECT col3 FROM tab3 WHERE (col1 > 93.79)) O
 require parquet
 
 #
-statement ok
-pragma disable_verification
-
 # one column without NULL, and two columns (varchar and bigint) that are all NULL
 statement ok
 copy (select hash(range + 1) i, null::varchar j, null::bigint k from range(100)) to '{TEST_DIR}/cm1.parquet'
@@ -184,7 +181,7 @@ true	false	true	false
 
 # this should lead to a plan where both all-NULL columns (varchar j and bigint k) are compressed
 statement ok
-PRAGMA explain_output = PHYSICAL_ONLY
+SET explain_output = 'PHYSICAL_ONLY'
 
 query II
 explain select * from read_parquet('{TEST_DIR}/cm*.parquet', union_by_name=true) order by i
@@ -199,7 +196,7 @@ statement ok
 call dbgen(sf=0.01)
 
 statement ok
-PRAGMA explain_output = PHYSICAL_ONLY
+SET explain_output = 'PHYSICAL_ONLY'
 
 # tpch q1 should use perfect hash aggregate
 query II
@@ -229,7 +226,7 @@ ORDER BY
 physical_plan	<REGEX>:.*PERFECT_HASH_GROUP_BY.*
 
 statement ok
-PRAGMA explain_output = OPTIMIZED_ONLY
+SET explain_output = 'OPTIMIZED_ONLY'
 
 # test that we're compressing lineitem
 query II

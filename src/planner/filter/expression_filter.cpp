@@ -1,18 +1,23 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/common/in_clause.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/function/arg_properties.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/cast/cast_statistics.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/expression_barrier.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/planner/filter/bloom_filter.hpp"
 #include "duckdb/planner/filter/dynamic_filter.hpp"
@@ -30,6 +35,45 @@
 #include "duckdb/function/scalar/struct_utils.hpp"
 
 namespace duckdb {
+
+bool ExpressionFilter::IsNativeInFilter(const Expression &expr) {
+	if (expr.GetExpressionType() != ExpressionType::COMPARE_IN) {
+		return false;
+	}
+	auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+	if (children.size() < 2 || children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+	    children[0]->Cast<BoundReferenceExpression>().Index() != 0) {
+		return false;
+	}
+	const auto type = children[0]->GetReturnType().InternalType();
+	if (!TypeIsNumeric(type) && type != PhysicalType::BOOL && type != PhysicalType::VARCHAR &&
+	    type != PhysicalType::INTERVAL) {
+		return false;
+	}
+	for (idx_t i = 1; i < children.size(); i++) {
+		if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    children[i]->GetReturnType().InternalType() != type) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ExpressionFilter::IsSmallNativeInFilter(const Expression &expr) {
+	return expr.GetExpressionType() == ExpressionType::COMPARE_IN &&
+	       expr.Cast<BoundOperatorExpression>().GetChildren().size() < IN_CLAUSE_REWRITE_THRESHOLD &&
+	       ExpressionFilter::IsNativeInFilter(expr);
+}
+
+bool ExpressionFilter::SupportsConstantFilterPushdown(const LogicalType &type) {
+	if (TypeIsNumeric(type.InternalType())) {
+		return true;
+	}
+	if (type.InternalType() == PhysicalType::VARCHAR || type.InternalType() == PhysicalType::BOOL) {
+		return true;
+	}
+	return false;
+}
 
 ExpressionFilter::ExpressionFilter(unique_ptr<Expression> expr_p) : ExpressionFilter(std::move(expr_p), {}) {
 }
@@ -56,8 +100,8 @@ ExpressionFilter &ExpressionFilter::GetExpressionFilter(TableFilter &filter, con
 }
 
 unique_ptr<Expression> ExpressionFilter::CreateInExpression(unique_ptr<Expression> column, vector<Value> values) {
-	auto result = make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN);
-	result->GetChildrenMutable().push_back(std::move(column));
+	auto result =
+	    make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN, std::move(column));
 	for (auto &value : values) {
 		result->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(std::move(value)));
 	}
@@ -68,9 +112,46 @@ unique_ptr<Expression> ExpressionFilter::CreateNullCheckExpression(unique_ptr<Ex
                                                                    ExpressionType expression_type) {
 	D_ASSERT(expression_type == ExpressionType::OPERATOR_IS_NULL ||
 	         expression_type == ExpressionType::OPERATOR_IS_NOT_NULL);
-	auto result = make_uniq<BoundOperatorExpression>(expression_type, LogicalType::BOOLEAN);
-	result->GetChildrenMutable().push_back(std::move(column));
+	auto result = make_uniq<BoundOperatorExpression>(expression_type, LogicalType::BOOLEAN, std::move(column));
 	return std::move(result);
+}
+
+unique_ptr<ExpressionFilter> ExpressionFilter::CreateComparisonFilter(ExpressionType comparison_type, Value constant) {
+	auto column = make_uniq<BoundReferenceExpression>(constant.type(), 0ULL);
+	auto comparison = BoundComparisonExpression::Create(comparison_type, std::move(column),
+	                                                    make_uniq<BoundConstantExpression>(std::move(constant)));
+	return make_uniq<ExpressionFilter>(std::move(comparison));
+}
+
+unique_ptr<ExpressionFilter> ExpressionFilter::CreateSelectivityOptionalFilter(unique_ptr<Expression> child_expr,
+                                                                               const LogicalType &column_type,
+                                                                               SelectivityOptionalFilterType type) {
+	float selectivity_threshold;
+	idx_t n_vectors_to_check;
+	GetThresholdAndVectorsToCheck(type, selectivity_threshold, n_vectors_to_check);
+	return make_uniq<ExpressionFilter>(CreateSelectivityOptionalFilterExpression(
+	    std::move(child_expr), column_type, selectivity_threshold, n_vectors_to_check));
+}
+
+bool ExpressionFilter::IsSimpleFilterColumnRef(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_REF ||
+	       expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+}
+
+optional_ptr<const BoundConstantExpression>
+ExpressionFilter::TryGetColumnConstantComparison(const BoundFunctionExpression &comparison,
+                                                 ExpressionType &comparison_type) {
+	auto &left = BoundComparisonExpression::Left(comparison);
+	auto &right = BoundComparisonExpression::Right(comparison);
+	comparison_type = comparison.GetExpressionType();
+	if (IsSimpleFilterColumnRef(left) && right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return right.Cast<BoundConstantExpression>();
+	}
+	if (IsSimpleFilterColumnRef(right) && left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		comparison_type = FlipComparisonExpression(comparison_type);
+		return left.Cast<BoundConstantExpression>();
+	}
+	return nullptr;
 }
 
 static bool IsOptionalInternalFunction(const BoundFunctionExpression &func) {
@@ -105,23 +186,15 @@ static bool IsOptionalExpressionInternal(const Expression &expr, bool recurse_th
 	return true;
 }
 
-static bool ContainsInternalTableFilterFunction(const Expression &expr) {
+bool ExpressionFilter::ContainsInternalTableFilterFunction(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		if (TableFilterFunctions::IsTableFilterFunction(func.Function())) {
 			return true;
 		}
-		if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-			if (data.child_filter_expr && ContainsInternalTableFilterFunction(*data.child_filter_expr)) {
-				return true;
-			}
-		}
-		if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			if (data.child_filter_expr && ContainsInternalTableFilterFunction(*data.child_filter_expr)) {
-				return true;
-			}
+		auto optional_child = ExpressionFilter::GetOptionalFilterChild(func);
+		if (optional_child && ContainsInternalTableFilterFunction(*optional_child)) {
+			return true;
 		}
 	}
 	bool found = false;
@@ -136,15 +209,10 @@ static bool ContainsInternalTableFilterFunction(const Expression &expr) {
 static unique_ptr<Expression> UnwrapOptionalFiltersForConstantEvaluation(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
-		if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-			return data.child_filter_expr ? UnwrapOptionalFiltersForConstantEvaluation(*data.child_filter_expr)
-			                              : make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
-		}
-		if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			return data.child_filter_expr ? UnwrapOptionalFiltersForConstantEvaluation(*data.child_filter_expr)
-			                              : make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+		if (IsOptionalInternalFunction(func) && func.BindInfo()) {
+			auto optional_child = ExpressionFilter::GetOptionalFilterChild(func);
+			return optional_child ? UnwrapOptionalFiltersForConstantEvaluation(*optional_child)
+			                      : make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 		}
 	}
 	auto result = expr.Copy();
@@ -177,8 +245,9 @@ FilterPropagateResult ExpressionFilter::CheckStatistics(ClientContext &context, 
 	return CheckExpressionStatistics(&context, *expr, stats);
 }
 
-static FilterPropagateResult CheckZonemapAgainstConstants(const BaseStatistics &stats, ExpressionType comparison_type,
-                                                          array_ptr<const Value> values) {
+FilterPropagateResult ExpressionFilter::CheckZonemapAgainstConstants(const BaseStatistics &stats,
+                                                                     ExpressionType comparison_type,
+                                                                     array_ptr<const Value> values) {
 	D_ASSERT(values.size() > 0);
 	switch (values[0].type().InternalType()) {
 	case PhysicalType::BOOL:
@@ -199,6 +268,9 @@ static FilterPropagateResult CheckZonemapAgainstConstants(const BaseStatistics &
 	case PhysicalType::VARCHAR:
 		if (stats.GetStatsType() == StatisticsType::STRING_STATS) {
 			return StringStats::CheckZonemap(stats, comparison_type, values);
+		}
+		if (stats.GetStatsType() == StatisticsType::BIGNUM_STATS) {
+			return BignumStats::CheckZonemap(stats, comparison_type, values);
 		}
 		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	default:
@@ -226,6 +298,10 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 	case ExpressionClass::BOUND_FUNCTION: {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 
+		if (ExpressionBarrier::IsBarrier(func)) {
+			// the barrier returns its argument unchanged
+			return TryGetExpressionStats(context_p, *func.GetChildren()[0], input_stats, owned_stats);
+		}
 		if (BoundCastExpression::IsCast(func)) {
 			auto &cast_child = BoundCastExpression::Child(func);
 			auto child_stats = TryGetExpressionStats(context_p, cast_child, input_stats, owned_stats);
@@ -260,6 +336,11 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 			vector<BaseStatistics> child_stats;
 			child_stats.reserve(func.GetChildren().size());
 			for (auto &child_expr : func.GetChildren()) {
+				if (child_expr->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+					// a lambda has no value, the callback of its function derives what it produces
+					child_stats.push_back(BaseStatistics::CreateUnknown(child_expr->GetReturnType()));
+					continue;
+				}
 				auto child_stat = TryGetExpressionStats(context_p, *child_expr, input_stats, owned_stats);
 				if (!child_stat) {
 					return nullptr;
@@ -267,10 +348,15 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 				child_stats.push_back(child_stat->Copy());
 			}
 
+			auto constant_stats = StatisticsPropagator::PropagateConstantInputs(*context_p, func, child_stats);
+			if (constant_stats) {
+				owned_stats.push_back(std::move(constant_stats));
+				return owned_stats.back().get();
+			}
 			// Use copy to avoid expression rewritten
 			auto expr_copy = func.Copy();
 			auto &func_copy = expr_copy->Cast<BoundFunctionExpression>();
-			FunctionStatisticsInput input(func_copy, func_copy.BindInfo(), child_stats, &expr_copy);
+			FunctionStatisticsInput input(func_copy, func_copy.BindInfoMutable(), child_stats, &expr_copy);
 			owned_stats.push_back(func.Function().GetStatisticsCallback()(*context_p, input));
 			return owned_stats.back().get();
 		}
@@ -278,7 +364,7 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 		// No custom callback: fall back to the declared monotonicity (ArgProperties) and derive output
 		// bounds by evaluating the function at the corners of each argument's range. This lets a
 		// f(col) OP const filter prune row groups via the zonemap of the base column.
-		if (func.Function().HasArgProperties()) {
+		if (func.Function().GetStability() != FunctionStability::VOLATILE) {
 			vector<BaseStatistics> child_stats;
 			child_stats.reserve(func.GetChildren().size());
 			for (auto &child_expr : func.GetChildren()) {
@@ -286,7 +372,10 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 				child_stats.push_back(child_stat ? child_stat->Copy()
 				                                 : BaseStatistics::CreateUnknown(child_expr->GetReturnType()));
 			}
-			auto derived = StatisticsPropagator::PropagateMonotoneBounds(*context_p, func, child_stats);
+			auto derived = StatisticsPropagator::PropagateConstantInputs(*context_p, func, child_stats);
+			if (!derived) {
+				derived = StatisticsPropagator::PropagateMonotoneBounds(*context_p, func, child_stats);
+			}
 			if (derived) {
 				owned_stats.push_back(std::move(derived));
 				return owned_stats.back().get();
@@ -294,6 +383,24 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 		}
 
 		return nullptr;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		// Output range is the union of the ELSE and every THEN branch.
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		auto else_stats = TryGetExpressionStats(context_p, case_expr.Else(), input_stats, owned_stats);
+		if (!else_stats) {
+			return nullptr;
+		}
+		auto merged = else_stats->ToUnique();
+		for (auto &check : case_expr.CaseChecks()) {
+			auto then_stats = TryGetExpressionStats(context_p, *check.then_expr, input_stats, owned_stats);
+			if (!then_stats) {
+				return nullptr;
+			}
+			merged->Merge(*then_stats);
+		}
+		owned_stats.push_back(std::move(merged));
+		return owned_stats.back().get();
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op = expr.Cast<BoundOperatorExpression>();
@@ -329,6 +436,87 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 	default:
 		return nullptr;
 	}
+}
+
+static bool CanDeriveExpressionStatistics(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+		return true;
+	case ExpressionClass::BOUND_CONSTANT:
+		return !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &func = expr.Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(func)) {
+			return BoundCastExpression::GetBoundCast(func).HasStatisticsCallback() &&
+			       CanDeriveExpressionStatistics(BoundCastExpression::Child(func));
+		}
+		if (func.Function().HasStatisticsCallback()) {
+			for (const auto &child : func.GetChildren()) {
+				if (!CanDeriveExpressionStatistics(*child)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		if (!func.Function().HasArgProperties() || func.GetChildren().empty() ||
+		    BaseStatistics::GetStatsType(func.GetReturnType()) != StatisticsType::NUMERIC_STATS ||
+		    func.GetReturnType().InternalType() == PhysicalType::BOOL) {
+			return false;
+		}
+		for (idx_t child_idx = 0; child_idx < func.GetChildren().size(); ++child_idx) {
+			const auto &child = *func.GetChildren()[child_idx];
+			if (child.IsFoldable()) {
+				continue;
+			}
+			if (!IsKnownMonotonic(func.Function().GetArgProperties(child_idx).monotonicity) ||
+			    !CanDeriveExpressionStatistics(child)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+static bool CanPropagateExpressionStatisticsInternal(const Expression &expr) {
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		switch (expr.GetExpressionType()) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			break;
+		default:
+			return false;
+		}
+		const auto &comparison = expr.Cast<BoundFunctionExpression>();
+		return CanDeriveExpressionStatistics(BoundComparisonExpression::Left(comparison)) &&
+		       CanDeriveExpressionStatistics(BoundComparisonExpression::Right(comparison));
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+		return false;
+	}
+	const auto &conjunction = expr.Cast<BoundConjunctionExpression>();
+	if ((conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
+	     conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_OR) ||
+	    conjunction.GetChildren().empty()) {
+		return false;
+	}
+	for (const auto &child : conjunction.GetChildren()) {
+		if (!CanPropagateExpressionStatisticsInternal(*child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ExpressionFilter::CanPropagateExpressionStatistics(const Expression &expr) {
+	return expr.IsConsistent() && !expr.CanThrow() && CanPropagateExpressionStatisticsInternal(expr);
 }
 
 static optional_ptr<const BaseStatistics> TryGetFilterStats(optional_ptr<ClientContext> context_p,
@@ -454,8 +642,8 @@ static FilterPropagateResult CheckComparisonStatistics(optional_ptr<ClientContex
 		return comparison_type == ExpressionType::COMPARE_DISTINCT_FROM ? FilterPropagateResult::FILTER_ALWAYS_TRUE
 		                                                                : FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	}
-	auto result =
-	    CheckZonemapAgainstConstants(*filter_stats, comparison_type, array_ptr<const Value>(&comparison_constant, 1));
+	auto result = ExpressionFilter::CheckZonemapAgainstConstants(*filter_stats, comparison_type,
+	                                                             array_ptr<const Value>(&comparison_constant, 1));
 	if (filter_stats->CanHaveNull()) {
 		if (result == FilterPropagateResult::FILTER_ALWAYS_FALSE &&
 		    comparison_type != ExpressionType::COMPARE_DISTINCT_FROM) {
@@ -491,10 +679,10 @@ static FilterPropagateResult CheckBetweenStatistics(optional_ptr<ClientContext> 
 	if (!between_stats->CanHaveNoNull()) {
 		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	}
-	auto lower_res = CheckZonemapAgainstConstants(*between_stats, BoundBetweenExpression::LowerComparisonType(between),
-	                                              array_ptr<const Value>(&lower_val, 1));
-	auto upper_res = CheckZonemapAgainstConstants(*between_stats, BoundBetweenExpression::UpperComparisonType(between),
-	                                              array_ptr<const Value>(&upper_val, 1));
+	auto lower_res = ExpressionFilter::CheckZonemapAgainstConstants(
+	    *between_stats, BoundBetweenExpression::LowerComparisonType(between), array_ptr<const Value>(&lower_val, 1));
+	auto upper_res = ExpressionFilter::CheckZonemapAgainstConstants(
+	    *between_stats, BoundBetweenExpression::UpperComparisonType(between), array_ptr<const Value>(&upper_val, 1));
 	if (between_stats->CanHaveNull()) {
 		if (lower_res == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
 		    upper_res == FilterPropagateResult::FILTER_ALWAYS_FALSE) {
@@ -513,9 +701,36 @@ static FilterPropagateResult CheckBetweenStatistics(optional_ptr<ClientContext> 
 	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 }
 
+static FilterPropagateResult CheckBoolStatistics(const BaseStatistics &stats, bool negated) {
+	if (stats.GetType().id() != LogicalTypeId::BOOLEAN) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (!stats.CanHaveNoNull()) {
+		return FilterPropagateResult::FILTER_FALSE_OR_NULL;
+	}
+	if (!NumericStats::HasMinMax(stats)) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	const auto min_v = NumericStats::Min(stats).GetValue<bool>();
+	const auto max_v = NumericStats::Max(stats).GetValue<bool>();
+	if (min_v != max_v) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	const bool value = negated ? !min_v : min_v;
+	if (!value) {
+		return stats.CanHaveNull() ? FilterPropagateResult::FILTER_FALSE_OR_NULL
+		                           : FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	return stats.CanHaveNull() ? FilterPropagateResult::FILTER_TRUE_OR_NULL : FilterPropagateResult::FILTER_ALWAYS_TRUE;
+}
+
 static FilterPropagateResult CheckFunctionStatistics(optional_ptr<ClientContext> context_p,
                                                      const BoundFunctionExpression &func_expr,
                                                      array_ptr<const BaseStatistics> input_stats) {
+	if (ExpressionBarrier::IsBarrier(func_expr)) {
+		// pruning never evaluates the expression, and only ever removes rows - the barrier can be seen through
+		return ExpressionFilter::CheckExpressionStatistics(context_p, *func_expr.GetChildren()[0], input_stats);
+	}
 	if (func_expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
 		return CheckBetweenStatistics(context_p, func_expr, input_stats);
 	}
@@ -523,7 +738,15 @@ static FilterPropagateResult CheckFunctionStatistics(optional_ptr<ClientContext>
 		return CheckComparisonStatistics(context_p, func_expr, input_stats);
 	}
 	if (!func_expr.Function().HasFilterPruneCallback()) {
-		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		if (func_expr.GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		vector<unique_ptr<BaseStatistics>> owned_stats;
+		const auto function_stats = TryGetFilterStats(context_p, func_expr, input_stats, owned_stats);
+		if (!function_stats) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		return CheckBoolStatistics(*function_stats, /*negated=*/false);
 	}
 	// Derive the statistics of each argument. This lets a callback prune regardless of which argument is the column and
 	// which is the constant (e.g. `foo(col, const)` vs `foo(const, col`).
@@ -597,16 +820,30 @@ static FilterPropagateResult CheckInOperatorStatistics(optional_ptr<ClientContex
 		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	}
 	array_ptr<const Value> constants(values.data(), values.size());
-	auto result = CheckZonemapAgainstConstants(*filter_stats, ExpressionType::COMPARE_EQUAL, constants);
+	auto result =
+	    ExpressionFilter::CheckZonemapAgainstConstants(*filter_stats, ExpressionType::COMPARE_EQUAL, constants);
 	if (result == FilterPropagateResult::NO_PRUNING_POSSIBLE &&
 	    NumericStats::ConstantsCoverRange(*filter_stats, constants)) {
 		// an integral column whose whole [min, max] range is listed always matches
 		result = FilterPropagateResult::FILTER_ALWAYS_TRUE;
 	}
 	if (result == FilterPropagateResult::FILTER_ALWAYS_TRUE && filter_stats->CanHaveNull()) {
-		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		return FilterPropagateResult::FILTER_TRUE_OR_NULL;
 	}
 	return result;
+}
+
+static FilterPropagateResult CheckBoolRefStatistics(const Expression &expr, array_ptr<const BaseStatistics> input_stats,
+                                                    bool negated) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_REF ||
+	    expr.GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	auto index = expr.Cast<BoundReferenceExpression>().Index();
+	if (index >= input_stats.size()) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	return CheckBoolStatistics(input_stats[index], negated);
 }
 
 static FilterPropagateResult CheckNotOperatorStatistics(optional_ptr<ClientContext> context_p,
@@ -622,12 +859,32 @@ static FilterPropagateResult CheckNotOperatorStatistics(optional_ptr<ClientConte
 		    children[1]->Cast<BoundConstantExpression>().GetValue().IsNull()) {
 			return FilterPropagateResult::FILTER_FALSE_OR_NULL;
 		}
+		if (children.size() > 2 && ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
+			bool has_null = false;
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+					return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+				}
+				has_null |= children[i]->Cast<BoundConstantExpression>().GetValue().IsNull();
+			}
+			if (has_null) {
+				// A match is false and a non-match is NULL after NOT; neither passes a filter.
+				return FilterPropagateResult::FILTER_FALSE_OR_NULL;
+			}
+		}
+	}
+	auto bool_ref = CheckBoolRefStatistics(child, input_stats, true);
+	if (bool_ref != FilterPropagateResult::NO_PRUNING_POSSIBLE) {
+		return bool_ref;
 	}
 	// a child matching every row makes NOT match no row - the converse does not hold, since a child
 	// that matches no row may be NULL rather than false, and NOT NULL does not match either
-	if (ExpressionFilter::CheckExpressionStatistics(context_p, child, input_stats) ==
-	    FilterPropagateResult::FILTER_ALWAYS_TRUE) {
+	auto child_result = ExpressionFilter::CheckExpressionStatistics(context_p, child, input_stats);
+	if (child_result == FilterPropagateResult::FILTER_ALWAYS_TRUE) {
 		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	if (child_result == FilterPropagateResult::FILTER_TRUE_OR_NULL) {
+		return FilterPropagateResult::FILTER_FALSE_OR_NULL;
 	}
 	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 }
@@ -668,8 +925,9 @@ static FilterPropagateResult CheckConjunctionStatistics(optional_ptr<ClientConte
 		}
 		return result;
 	}
-	case ExpressionType::CONJUNCTION_OR:
+	case ExpressionType::CONJUNCTION_OR: {
 		D_ASSERT(!conj.GetChildren().empty());
+		auto result = FilterPropagateResult::FILTER_ALWAYS_FALSE;
 		for (auto &child : conj.GetChildren()) {
 			auto prune_result = ExpressionFilter::CheckExpressionStatistics(context_p, *child, input_stats);
 			if (prune_result == FilterPropagateResult::NO_PRUNING_POSSIBLE) {
@@ -678,8 +936,15 @@ static FilterPropagateResult CheckConjunctionStatistics(optional_ptr<ClientConte
 			if (prune_result == FilterPropagateResult::FILTER_ALWAYS_TRUE) {
 				return FilterPropagateResult::FILTER_ALWAYS_TRUE;
 			}
+			if (prune_result == FilterPropagateResult::FILTER_TRUE_OR_NULL) {
+				result = FilterPropagateResult::FILTER_TRUE_OR_NULL;
+			} else if (prune_result == FilterPropagateResult::FILTER_FALSE_OR_NULL &&
+			           result == FilterPropagateResult::FILTER_ALWAYS_FALSE) {
+				result = FilterPropagateResult::FILTER_FALSE_OR_NULL;
+			}
 		}
-		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+		return result;
+	}
 	default:
 		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	}
@@ -709,6 +974,19 @@ FilterPropagateResult ExpressionFilter::CheckExpressionStatistics(optional_ptr<C
 		return CheckOperatorStatistics(context_p, expr.Cast<BoundOperatorExpression>(), input_stats);
 	case ExpressionClass::BOUND_CONJUNCTION:
 		return CheckConjunctionStatistics(context_p, expr.Cast<BoundConjunctionExpression>(), input_stats);
+	case ExpressionClass::BOUND_REF:
+		return CheckBoolRefStatistics(expr, input_stats, false);
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+		if (value.type().id() != LogicalTypeId::BOOLEAN) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		if (value.IsNull()) {
+			return FilterPropagateResult::FILTER_FALSE_OR_NULL;
+		}
+		return BooleanValue::Get(value) ? FilterPropagateResult::FILTER_ALWAYS_TRUE
+		                                : FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
 	default:
 		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	}
@@ -720,17 +998,9 @@ bool ExpressionFilter::ContainsInternalFunction(const Expression &expr, const st
 		if (func.Function().GetName() == func_name) {
 			return true;
 		}
-		if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-			if (data.child_filter_expr && ContainsInternalFunction(*data.child_filter_expr, func_name)) {
-				return true;
-			}
-		}
-		if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
-			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			if (data.child_filter_expr && ContainsInternalFunction(*data.child_filter_expr, func_name)) {
-				return true;
-			}
+		auto optional_child = GetOptionalFilterChild(func);
+		if (optional_child && ContainsInternalFunction(*optional_child, func_name)) {
+			return true;
 		}
 	}
 	bool found = false;
@@ -746,8 +1016,29 @@ bool ExpressionFilter::IsOptionalExpression(const Expression &expr) {
 	return IsOptionalExpressionInternal(expr, true, true);
 }
 
+bool ExpressionFilter::IsPruningOnlyExpression(const Expression &expr) {
+	return IsOptionalExpressionInternal(expr, true, false);
+}
+
 bool ExpressionFilter::IsRootOptionalExpression(const Expression &expr) {
 	return IsOptionalExpressionInternal(expr, false, true);
+}
+
+optional_ptr<const Expression> ExpressionFilter::GetOptionalFilterChild(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (!func.BindInfo()) {
+		return nullptr;
+	}
+	if (func.Function().GetName() == OptionalFilterScalarFun::NAME) {
+		return func.BindInfo()->Cast<OptionalFilterFunctionData>().child_filter_expr.get();
+	}
+	if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME) {
+		return func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>().child_filter_expr.get();
+	}
+	return nullptr;
 }
 
 bool ExpressionFilter::IsOptionalFilter(const TableFilter &filter) {
@@ -776,21 +1067,31 @@ static shared_ptr<DynamicFilterData> TryGetRootDynamicFilterData(const Expressio
 	return func.BindInfo()->Cast<DynamicFilterFunctionData>().filter_data;
 }
 
-shared_ptr<DynamicFilterData> ExpressionFilter::GetRootOptionalDynamicFilterData(const TableFilter &filter) {
-	auto &expr_filter = GetExpressionFilter(filter, "ExpressionFilter::GetRootOptionalDynamicFilterData");
-	if (expr_filter.expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+static shared_ptr<DynamicFilterData> TryGetOptionalDynamicFilterData(const Expression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			auto filter_data = TryGetOptionalDynamicFilterData(*child);
+			if (filter_data) {
+				return filter_data;
+			}
+		}
 		return nullptr;
 	}
-	auto &func = expr_filter.expr->Cast<BoundFunctionExpression>();
-	if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
-		auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
-		return data.child_filter_expr ? TryGetRootDynamicFilterData(*data.child_filter_expr) : nullptr;
+	auto optional_child = ExpressionFilter::GetOptionalFilterChild(expr);
+	return optional_child ? TryGetRootDynamicFilterData(*optional_child) : nullptr;
+}
+
+shared_ptr<DynamicFilterData> ExpressionFilter::GetRootOptionalDynamicFilterData(const TableFilter &filter) {
+	auto &expr_filter = GetExpressionFilter(filter, "ExpressionFilter::GetRootOptionalDynamicFilterData");
+	if (expr_filter.expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		return nullptr;
 	}
-	if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
-		auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-		return data.child_filter_expr ? TryGetRootDynamicFilterData(*data.child_filter_expr) : nullptr;
-	}
-	return nullptr;
+	return TryGetOptionalDynamicFilterData(*expr_filter.expr);
+}
+
+shared_ptr<DynamicFilterData> ExpressionFilter::GetOptionalDynamicFilterData(const TableFilter &filter) {
+	auto &expr_filter = GetExpressionFilter(filter, "ExpressionFilter::GetOptionalDynamicFilterData");
+	return TryGetOptionalDynamicFilterData(*expr_filter.expr);
 }
 
 unique_ptr<ExpressionFilter> ExpressionFilter::FromTableFilter(const TableFilter &filter, const LogicalType &col_type) {
@@ -819,22 +1120,11 @@ string ExpressionFilter::InternalFunctionToString(const BoundFunctionExpression 
 		const auto has_filter_data =
 		    func_expr.BindInfo() && func_expr.BindInfo()->Cast<DynamicFilterFunctionData>().filter_data;
 		return DynamicFilterScalarFun::ToString(column_name, has_filter_data);
-	} else if (func_name == OptionalFilterScalarFun::NAME) {
-		string child_filter_string;
-		if (func_expr.BindInfo()) {
-			auto &data = func_expr.BindInfo()->Cast<OptionalFilterFunctionData>();
-			if (data.child_filter_expr) {
-				child_filter_string = ExpressionToFriendlyString(*data.child_filter_expr, column_name);
-			}
-		}
-		return OptionalFilterScalarFun::ToString(child_filter_string);
-	} else if (func_name == SelectivityOptionalFilterScalarFun::NAME) {
-		string child_filter_string;
-		if (func_expr.BindInfo()) {
-			auto &data = func_expr.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
-			if (data.child_filter_expr) {
-				child_filter_string = ExpressionToFriendlyString(*data.child_filter_expr, column_name);
-			}
+	} else if (IsOptionalInternalFunction(func_expr)) {
+		auto optional_child = GetOptionalFilterChild(func_expr);
+		auto child_filter_string = optional_child ? ExpressionToFriendlyString(*optional_child, column_name) : string();
+		if (func_name == OptionalFilterScalarFun::NAME) {
+			return OptionalFilterScalarFun::ToString(child_filter_string);
 		}
 		return SelectivityOptionalFilterScalarFun::ToString(child_filter_string);
 	}

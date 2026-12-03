@@ -11,9 +11,10 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_reader_options.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
-#include "duckdb/common/query_context.hpp"
+#include "duckdb/main/context.hpp"
 
 namespace duckdb {
+class AsyncFileWriter;
 class MemoryStream;
 
 enum class CSVNewLineMode {
@@ -61,10 +62,14 @@ class CSVWriter {
 public:
 	//! Create a CSVWriter that writes to a (non-owned) WriteStream
 	CSVWriter(WriteStream &stream, vector<Identifier> name_list, bool shared = true);
+	//! Create a CSVWriter with the full set of options that writes to a (non-owned) AsyncFileWriter
+	CSVWriter(const CSVReaderOptions &options, AsyncFileWriter &file_writer, bool shared = true);
 
 	//! Create a CSVWriter that writes to a file
-	CSVWriter(CSVReaderOptions &options, FileSystem &fs, const string &file_path, FileCompressionType compression,
-	          QueryContext context = QueryContext(), bool shared = true);
+	CSVWriter(const CSVReaderOptions &options, FileSystem &fs, const string &file_path, FileCompressionType compression,
+	          Context &context, bool shared = true);
+
+	~CSVWriter();
 
 	//! Writes header and prefix if necessary
 	void Initialize(bool force = false);
@@ -122,6 +127,8 @@ protected:
 
 	//! (optional) The owned file writer of this CSVWriter
 	unique_ptr<BufferedFileWriter> file_writer;
+	//! (optional) The non-owned async file writer of this CSVWriter
+	optional_ptr<AsyncFileWriter> async_file_writer;
 
 	//! The WriteStream to write the CSV data to
 	WriteStream &write_stream;

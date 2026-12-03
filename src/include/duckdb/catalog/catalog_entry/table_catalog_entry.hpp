@@ -27,6 +27,7 @@
 namespace duckdb {
 
 class DataTable;
+class DuckTableEntry;
 struct CreateTriggerInfo;
 
 struct RenameColumnInfo;
@@ -71,25 +72,25 @@ public:
 public:
 	DUCKDB_API unique_ptr<CreateInfo> GetInfo() const override;
 
-	DUCKDB_API bool HasGeneratedColumns() const;
+	DUCKDB_API virtual bool HasGeneratedColumns() const;
 
 	//! Returns whether or not a column with the given name exists
-	DUCKDB_API bool ColumnExists(const Identifier &name) const;
+	DUCKDB_API virtual bool ColumnExists(const Identifier &name) const;
 	//! Returns a reference to the column of the specified name. Throws an
 	//! exception if the column does not exist.
-	DUCKDB_API const ColumnDefinition &GetColumn(const Identifier &name) const;
+	DUCKDB_API virtual const ColumnDefinition &GetColumn(const Identifier &name) const;
 	//! Returns a reference to the column of the specified logical index. Throws an
 	//! exception if the column does not exist.
-	DUCKDB_API const ColumnDefinition &GetColumn(LogicalIndex idx) const;
+	DUCKDB_API virtual const ColumnDefinition &GetColumn(LogicalIndex idx) const;
 	//! Returns a list of types of the table, excluding generated columns
-	DUCKDB_API vector<LogicalType> GetTypes() const;
+	DUCKDB_API virtual vector<LogicalType> GetTypes() const;
 	//! Returns a list of the columns of the table
-	DUCKDB_API const ColumnList &GetColumns() const;
+	DUCKDB_API virtual const ColumnList &GetColumns() const = 0;
 	//! Returns the underlying storage of the table
 	virtual DataTable &GetStorage();
 
 	//! Returns a list of the constraints of the table
-	DUCKDB_API const vector<unique_ptr<Constraint>> &GetConstraints() const;
+	DUCKDB_API virtual const vector<unique_ptr<Constraint>> &GetConstraints() const;
 	DUCKDB_API string ToSQL() const override;
 
 	//! Get statistics of a column (physical or virtual) within the table
@@ -101,7 +102,7 @@ public:
 	//! If the column does not exist:
 	//! If if_column_exists is true, returns DConstants::INVALID_INDEX
 	//! If if_column_exists is false, throws an exception
-	DUCKDB_API LogicalIndex GetColumnIndex(Identifier &name, bool if_exists = false) const;
+	DUCKDB_API virtual LogicalIndex GetColumnIndex(Identifier &name, bool if_exists = false) const;
 	DUCKDB_API StorageIndex GetStorageIndex(const ColumnIndex &column_index) const;
 
 	//! Returns the scan function that can be used to scan the given table
@@ -109,8 +110,15 @@ public:
 	virtual TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
 	                                      const EntryLookupInfo &lookup_info);
 
+	//! Whether this table should be bound like a DuckDB table. Entries that are not a DuckTableEntry can also
+	//! return true (e.g. to have DML bound with the DuckDB table layout), so use TryGetDuckTableEntry() instead of
+	//! casting.
 	virtual bool IsDuckTable() const {
 		return false;
+	}
+	//! Returns this entry as a DuckTableEntry, or nullptr if it is not one
+	virtual optional_ptr<DuckTableEntry> TryGetDuckTableEntry() {
+		return nullptr;
 	}
 
 	DUCKDB_API static string ColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<Constraint>> &constraints);
@@ -120,12 +128,12 @@ public:
 
 	//! Returns a list of segment information for this table, if exists
 	virtual vector<ColumnSegmentInfo>
-	GetColumnSegmentInfo(const QueryContext &context,
+	GetColumnSegmentInfo(Context &context,
 	                     const ColumnSegmentInfoScanOptions &options = ColumnSegmentInfoScanOptions {});
 	//! Initialize an incremental scan over the table's column segment info.
 	virtual void InitializeColumnSegmentInfoScan(ColumnSegmentInfoScanState &state);
 	//! Append the next row group's column segment info to result. Returns false when no row groups remain.
-	virtual bool ScanColumnSegmentInfo(const QueryContext &context, ColumnSegmentInfoScanState &state,
+	virtual bool ScanColumnSegmentInfo(Context &context, ColumnSegmentInfoScanState &state,
 	                                   vector<ColumnSegmentInfo> &result);
 
 	//! Returns the storage info of this table
@@ -156,6 +164,8 @@ public:
 	                          const std::function<void(CatalogEntry &)> &callback) const;
 	//! Get the trigger with the given name on this table
 	virtual optional_ptr<CatalogEntry> GetTrigger(CatalogTransaction transaction, const Identifier &name) const;
+	//! Drop a trigger from this table (throws for table types that don't support triggers)
+	virtual bool DropTrigger(CatalogTransaction transaction, const Identifier &name, bool cascade);
 	//! Collect triggers matching the given event type and for_each granularity, regardless of timing
 	vector<const_reference<TriggerCatalogEntry>>
 	GetTriggersForEvent(CatalogTransaction transaction, TriggerEventType event_type, TriggerForEach for_each) const;
@@ -165,8 +175,6 @@ public:
 	                                                                 TriggerForEach for_each) const;
 
 protected:
-	//! A list of columns that are part of this table
-	ColumnList columns;
 	//! A list of constraints that are part of this table
 	vector<unique_ptr<Constraint>> constraints;
 };

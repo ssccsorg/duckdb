@@ -24,9 +24,9 @@ namespace duckdb_base_std {
 } // namespace duckdb_base_std
 #endif
 // optional support for printing stacktraces on a crash -- using the backtrace support in DuckDB
-#ifdef DUCKDB_DEBUG_STACKTRACE
+#if defined(DUCKDB_DEBUG_STACKTRACE) || defined(DUCKDB_UNITTEST_CRASH_STACKTRACE)
 #include "duckdb/common/exception.hpp"
-#define CATCH_STACKTRACE(X) duckdb::Exception::FormatStackTrace(X).c_str()
+#define CATCH_STACKTRACE(X) duckdb::Exception::FormatStackTrace(X)
 #endif
 
 #define CATCH_VERSION_MAJOR 2
@@ -5614,7 +5614,8 @@ namespace Catch {
                         Totals const& _totals,
                         std::string const& _stdOut,
                         std::string const& _stdErr,
-                        bool _aborting );
+                        bool _aborting,
+                        std::string const& _skipReason = "" );
 
         TestCaseStats( TestCaseStats const& )              = default;
         TestCaseStats( TestCaseStats && )                  = default;
@@ -5626,6 +5627,7 @@ namespace Catch {
         Totals totals;
         std::string stdOut;
         std::string stdErr;
+        std::string skipReason;
         bool aborting;
     };
 
@@ -10878,7 +10880,8 @@ namespace {
     //! Signals fatal error message to the run context
     void reportFatal( char const * message ) {
 #ifdef CATCH_STACKTRACE
-        message = (const char*) CATCH_STACKTRACE(message); //enrich error message with a stacktrace
+        auto messageWithStacktrace = CATCH_STACKTRACE(message);
+        message = messageWithStacktrace.c_str();
 #endif
         Catch::getCurrentContext().getResultCapture()->handleFatalErrorCondition( message );
     }
@@ -10975,6 +10978,9 @@ namespace Catch {
         { SIGILL,  "SIGILL - Illegal instruction signal" },
         { SIGFPE,  "SIGFPE - Floating point error signal" },
         { SIGSEGV, "SIGSEGV - Segmentation violation signal" },
+#ifdef SIGBUS
+        { SIGBUS,  "SIGBUS - Bus error signal" },
+#endif
         { SIGTERM, "SIGTERM - Termination request signal" },
         { SIGABRT, "SIGABRT - Abort (abnormal termination) signal" }
     };
@@ -11001,7 +11007,7 @@ namespace Catch {
             sigaction(signalDefs[i].id, &oldSigActions[i], nullptr);
         }
         // Return the old stack
-#ifndef CATCH_STACKTRACE
+#if !defined(CATCH_STACKTRACE) || !defined(__APPLE__)
         sigaltstack(&oldSigStack, nullptr); // sigaltstack prevents catch-stacktrace to work (on MacOS)
 #endif
     }
@@ -11042,7 +11048,7 @@ namespace Catch {
         sigStack.ss_sp = altStackMem;
         sigStack.ss_size = altStackSize;
         sigStack.ss_flags = 0;
-#ifndef CATCH_STACKTRACE
+#if !defined(CATCH_STACKTRACE) || !defined(__APPLE__)
         sigaltstack(&sigStack, &oldSigStack); // sigaltstack prevents catch-stacktrace to work (on MacOS)
 #endif
         struct sigaction sa = { };
@@ -11243,11 +11249,13 @@ namespace Catch {
                                    Totals const& _totals,
                                    std::string const& _stdOut,
                                    std::string const& _stdErr,
-                                   bool _aborting )
+                                   bool _aborting,
+                                   std::string const& _skipReason )
     : testInfo( _testInfo ),
         totals( _totals ),
         stdOut( _stdOut ),
         stdErr( _stdErr ),
+        skipReason( _skipReason ),
         aborting( _aborting )
     {}
 
@@ -12902,7 +12910,8 @@ namespace Catch {
                                   deltaTotals,
                                   redirectedCout,
                                   redirectedCerr,
-                                  aborting()));
+                                  aborting(),
+                                  m_skippedTestReason));
 
         m_activeTestCase = nullptr;
         m_testCaseTracker = nullptr;
@@ -13464,8 +13473,11 @@ namespace Catch {
             GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
             return csbi.srWindow.Right - csbi.srWindow.Left + 1;
 #else
-            struct winsize w;
+            struct winsize w = {};
             ioctl(0, TIOCGWINSZ, &w);
+            if (w.ws_col == 0) {
+               return 120;
+            }
             return w.ws_col;
 #endif
         }

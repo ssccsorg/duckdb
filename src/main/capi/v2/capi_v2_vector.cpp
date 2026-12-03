@@ -1,5 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
@@ -9,6 +10,7 @@
 #include "duckdb/common/vector/map_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/union_vector.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 
 // Out-param zeroing on failure:
 //   - Pointer-bearing out-params (out_view, out_child, out_data) are
@@ -52,30 +54,86 @@ using namespace duckdb::capiv2;
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_vector_type(duckdb_v2_vector_handle vector, DUCKDB_V2_VECTOR_TYPE *out_type,
                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_type);
+	return WithErrorHandler(err, [&]() { *out_type = MapVectorType(Convert(vector)->GetVectorType()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vector_get_logical_type(duckdb_v2_vector_handle vector,
+                                                  duckdb_v2_logical_type_handle *out_type,
+                                                  duckdb_v2_error_info_handle *err) {
 	return WithErrorHandler(err, [&]() {
 		if (!vector || !out_type) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_vector_type");
+			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_logical_type");
 		}
-		*out_type = MapVectorType(Convert(vector)->GetVectorType());
+		*out_type = nullptr;
+		auto *vec = Convert(vector);
+		*out_type = Convert(vec->GetType());
 	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vector_flatten(duckdb_v2_vector_handle vector, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	return WithErrorHandler(err, [&]() { Convert(vector)->Flatten(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vector_cast(duckdb_v2_factory_handle factory, duckdb_v2_vector_handle source,
+                                      duckdb_v2_vector_handle target, DUCKDB_V2_CAST_MODE mode, bool *out_converted,
+                                      duckdb_v2_error_info_handle *cast_err, duckdb_v2_error_info_handle *err) {
+	if (cast_err) {
+		*cast_err = nullptr;
+	}
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_ARG(source);
+	DUCKDB_CHECK_ARG(target);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_flatten");
+		auto *src = Convert(source);
+		auto *dst = Convert(target);
+		if (src == dst) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_cast: source and target must be different vectors");
 		}
-		Convert(vector)->Flatten();
+		if (mode != DUCKDB_V2_CAST_MODE_NORMAL && mode != DUCKDB_V2_CAST_MODE_TRY) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_cast: invalid cast mode %d", static_cast<int>(mode));
+		}
+		const auto count = src->size();
+		// a try cast collects the error instead of throwing, and NULLs the rows that failed
+		duckdb::string error;
+		auto error_ptr = mode == DUCKDB_V2_CAST_MODE_TRY ? &error : nullptr;
+		auto context = Convert(factory)->TryGetClientContext();
+		// the casts expect a fresh result, so stale validity or data in the target cannot leak into it
+		duckdb::Vector result(dst->GetType(), count);
+		auto converted = context ? duckdb::VectorOperations::TryCast(*context, *src, result, count, error_ptr)
+		                         : duckdb::VectorOperations::DefaultTryCast(*src, result, count, error_ptr);
+		dst->Reference(result);
+		if (out_converted) {
+			*out_converted = converted;
+		}
+		if (cast_err && !converted) {
+			// rendered like any error the API reports, as a conversion error
+			auto info = duckdb::make_uniq<CV2ErrorInfo>();
+			try {
+				throw duckdb::ConversionException(error);
+			} catch (...) {
+				RenderCaughtError(info->code, info->message, info->raw_message);
+			}
+			*cast_err = Convert(info.release());
+		}
 	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckdb_v2_vector_handle source,
                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(source);
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !source) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_reference");
+		auto *vec = Convert(vector);
+		auto *src = Convert(source);
+		// The engine reports a mismatch as an INTERNAL error, and only by type id.
+		if (vec->GetType() != src->GetType()) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_reference: source type does not match the vector's logical type");
 		}
-		Convert(vector)->Reference(*Convert(source));
+		vec->Reference(*src);
 	});
 }
 
@@ -85,13 +143,13 @@ DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckd
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_view(duckdb_v2_vector_handle vector, duckdb_v2_vector_view *out_view,
                                           duckdb_v2_error_info_handle *err) {
-	if (out_view) {
-		std::memset(out_view, 0, sizeof(*out_view));
-	}
+	DUCKDB_CHECK_ARG(out_view);
+	// Zeroed before any rejection, the null-vector one included, so a failure
+	// leaves no stale pointers in the view.
+	std::memset(out_view, 0, sizeof(*out_view));
+	DUCKDB_CHECK_ARG(vector);
+
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_view) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_view");
-		}
 		auto *vec = Convert(vector);
 		auto vt = vec->GetVectorType();
 		if (!IsSupportedVectorType(vt)) {
@@ -141,13 +199,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_view(duckdb_v2_vector_handle vector, duckdb
 // ---------------------------------------------------------------------------
 DUCKDB_V2_ERROR duckdb_v2_vector_get_data_mutable(duckdb_v2_vector_handle vector, void **out_data,
                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_data);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("Vector pointer cannot be null.");
-		}
-		if (!out_data) {
-			throw duckdb::InvalidInputException("Output data pointer cannot be null.");
-		}
 		auto *vec = Convert(vector);
 
 		const auto vec_type = vec->GetVectorType();
@@ -166,13 +220,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_data_mutable(duckdb_v2_vector_handle vector
 
 DUCKDB_V2_ERROR duckdb_v2_vector_make_constant(duckdb_v2_vector_handle vector, duckdb_v2_value_handle value,
                                                idx_t count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(value);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("Vector cannot be null.");
-		}
-		if (!value) {
-			throw duckdb::InvalidInputException("Value cannot be null.");
-		}
 		auto *vec = Convert(vector);
 		auto *val = Convert(value);
 		// The engine only debug-asserts this in ConstantVector::Reference; a
@@ -187,12 +237,8 @@ DUCKDB_V2_ERROR duckdb_v2_vector_make_constant(duckdb_v2_vector_handle vector, d
 
 DUCKDB_V2_ERROR duckdb_v2_vector_make_sequence(duckdb_v2_vector_handle vector, int64_t start, int64_t increment,
                                                idx_t count, duckdb_v2_error_info_handle *err) {
-	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_make_sequence");
-		}
-		Convert(vector)->Sequence(start, increment, count);
-	});
+	DUCKDB_CHECK_ARG(vector);
+	return WithErrorHandler(err, [&]() { Convert(vector)->Sequence(start, increment, count); });
 }
 
 // ---------------------------------------------------------------------------
@@ -200,10 +246,8 @@ DUCKDB_V2_ERROR duckdb_v2_vector_make_sequence(duckdb_v2_vector_handle vector, i
 // ---------------------------------------------------------------------------
 
 DUCKDB_V2_ERROR duckdb_v2_vector_set_null(duckdb_v2_vector_handle vector, idx_t row, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_set_null");
-		}
 		auto *vec = Convert(vector);
 		if (vec->GetVectorType() != duckdb::VectorType::FLAT_VECTOR) {
 			throw duckdb::InvalidInputException("duckdb_v2_vector_set_null: only supported for FLAT vectors");
@@ -217,10 +261,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_null(duckdb_v2_vector_handle vector, idx_t 
 
 DUCKDB_V2_ERROR duckdb_v2_vector_flat_get_validity_mutable(duckdb_v2_vector_handle vector, uint64_t **out_validity,
                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_validity);
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_validity) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_flat_get_validity_mutable");
-		}
 		auto *vec = Convert(vector);
 		if (vec->GetVectorType() != duckdb::VectorType::FLAT_VECTOR) {
 			throw duckdb::InvalidInputException(
@@ -234,10 +277,8 @@ DUCKDB_V2_ERROR duckdb_v2_vector_flat_get_validity_mutable(duckdb_v2_vector_hand
 
 DUCKDB_V2_ERROR duckdb_v2_vector_constant_set_valid(duckdb_v2_vector_handle vector, bool validity,
                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_constant_set_valid");
-		}
 		auto *vec = Convert(vector);
 		if (vec->GetVectorType() != duckdb::VectorType::CONSTANT_VECTOR) {
 			throw duckdb::InvalidInputException(
@@ -251,8 +292,7 @@ DUCKDB_V2_ERROR duckdb_v2_vector_constant_set_valid(duckdb_v2_vector_handle vect
 //
 // Per-kind child counts:
 //   LIST    → 1 child  ([0] = elements)
-//   MAP     → 2 children ([0] = keys, [1] = values; V2 hides MAP's
-//                         internal LIST<STRUCT(K,V)>)
+//   MAP     → 1 child  ([0] = entries, a STRUCT(key, value))
 //   ARRAY   → 1 child  ([0] = elements)
 //   STRUCT  → N children ([i] = field i)
 //   UNION   → N+1 children ([0] = tag, [1..N] = members)
@@ -261,18 +301,15 @@ DUCKDB_V2_ERROR duckdb_v2_vector_constant_set_valid(duckdb_v2_vector_handle vect
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_child_count(duckdb_v2_vector_handle vector, idx_t *out_count,
                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_count);
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_count) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_child_count");
-		}
 		auto *vec = Convert(vector);
 		switch (vec->GetType().id()) {
 		case duckdb::LogicalTypeId::LIST:
+		case duckdb::LogicalTypeId::MAP:
 		case duckdb::LogicalTypeId::ARRAY:
 			*out_count = 1;
-			return;
-		case duckdb::LogicalTypeId::MAP:
-			*out_count = 2;
 			return;
 		case duckdb::LogicalTypeId::STRUCT:
 		case duckdb::LogicalTypeId::TUPLE:
@@ -290,11 +327,10 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_child_count(duckdb_v2_vector_handle vector,
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_child(duckdb_v2_vector_handle vector, idx_t index,
                                            duckdb_v2_vector_handle *out_child, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_child);
+	*out_child = nullptr;
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_child) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_child");
-		}
-		*out_child = nullptr;
 		auto *vec = Convert(vector);
 		switch (vec->GetType().id()) {
 		case duckdb::LogicalTypeId::LIST: {
@@ -305,6 +341,15 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_child(duckdb_v2_vector_handle vector, idx_t
 			*out_child = Convert(&child);
 			return;
 		}
+		case duckdb::LogicalTypeId::MAP: {
+			if (index != 0) {
+				throw duckdb::InvalidInputException(
+				    "duckdb_v2_vector_get_child: MAP has only child [0] (entries, a STRUCT(key, value))");
+			}
+			auto &entries = duckdb::ListVector::GetChildMutable(*vec);
+			*out_child = Convert(&entries);
+			return;
+		}
 		case duckdb::LogicalTypeId::ARRAY: {
 			if (index != 0) {
 				throw duckdb::InvalidInputException("duckdb_v2_vector_get_child: ARRAY has only child [0] (elements)");
@@ -312,21 +357,6 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_child(duckdb_v2_vector_handle vector, idx_t
 			auto &child = duckdb::ArrayVector::GetChildMutable(*vec);
 			*out_child = Convert(&child);
 			return;
-		}
-		case duckdb::LogicalTypeId::MAP: {
-			// V2 hides MAP's internal LIST<STRUCT(K,V)>: child [0] is the
-			// key vector, child [1] is the value vector.
-			if (index == 0) {
-				auto &keys = duckdb::MapVector::GetKeys(*vec);
-				*out_child = Convert(&keys);
-				return;
-			}
-			if (index == 1) {
-				auto &values = duckdb::MapVector::GetValues(*vec);
-				*out_child = Convert(&values);
-				return;
-			}
-			throw duckdb::InvalidInputException("duckdb_v2_vector_get_child: MAP children are [0]=keys, [1]=values");
 		}
 		case duckdb::LogicalTypeId::STRUCT:
 		case duckdb::LogicalTypeId::TUPLE: {
@@ -369,10 +399,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_child(duckdb_v2_vector_handle vector, idx_t
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_size(duckdb_v2_vector_handle vector, idx_t *out_size,
                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_size);
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_size) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_size");
-		}
 		auto *vec = Convert(vector);
 		*out_size = vec->size();
 	});
@@ -380,10 +409,8 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_size(duckdb_v2_vector_handle vector, idx_t 
 
 DUCKDB_V2_ERROR duckdb_v2_vector_set_size(duckdb_v2_vector_handle vector, idx_t size,
                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
 	return WithErrorHandler(err, [&]() {
-		if (!vector) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_set_size");
-		}
 		auto *vec = Convert(vector);
 		// Grow the underlying buffer first so the new logical size fits; constant vectors
 		// carry a single physical element and must not be reserved against.
@@ -400,11 +427,10 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_size(duckdb_v2_vector_handle vector, idx_t 
 
 DUCKDB_V2_ERROR duckdb_v2_vector_get_value(duckdb_v2_vector_handle vector, idx_t row, duckdb_v2_value_handle *out_value,
                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(out_value);
+	*out_value = nullptr;
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !out_value) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_get_value");
-		}
-		*out_value = nullptr;
 		auto *vec = Convert(vector);
 		if (row >= vec->size()) {
 			throw duckdb::InvalidInputException("row out of range in duckdb_v2_vector_get_value");
@@ -417,10 +443,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_value(duckdb_v2_vector_handle vector, idx_t
 
 DUCKDB_V2_ERROR duckdb_v2_vector_set_value(duckdb_v2_vector_handle vector, idx_t row, duckdb_v2_value_handle value,
                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(value);
 	return WithErrorHandler(err, [&]() {
-		if (!vector || !value) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_vector_set_value");
-		}
 		auto *vec = Convert(vector);
 		if (vec->GetVectorType() != duckdb::VectorType::FLAT_VECTOR) {
 			throw duckdb::InvalidInputException(
@@ -451,10 +476,9 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_value(duckdb_v2_vector_handle vector, idx_t
 
 DUCKDB_V2_ERROR duckdb_v2_bignum_decode(const uint8_t *in_data, idx_t in_length, uint8_t *out_data, idx_t out_capacity,
                                         idx_t *out_length, bool *out_is_negative, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(out_length);
+	DUCKDB_CHECK_ARG(out_is_negative);
 	return WithErrorHandler(err, [&]() {
-		if (!out_length || !out_is_negative) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_bignum_decode");
-		}
 		*out_length = 0;
 		*out_is_negative = false;
 		if (!in_data || in_length <= duckdb::Bignum::BIGNUM_HEADER_SIZE) {
@@ -480,10 +504,8 @@ DUCKDB_V2_ERROR duckdb_v2_bignum_decode(const uint8_t *in_data, idx_t in_length,
 
 DUCKDB_V2_ERROR duckdb_v2_bignum_encode(const uint8_t *in_data, idx_t in_length, bool is_negative, uint8_t *out_data,
                                         idx_t out_capacity, idx_t *out_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(out_length);
 	return WithErrorHandler(err, [&]() {
-		if (!out_length) {
-			throw duckdb::InvalidInputException("null argument to duckdb_v2_bignum_encode");
-		}
 		*out_length = 0;
 		if (!in_data || in_length == 0) {
 			throw duckdb::InvalidInputException("duckdb_v2_bignum_encode requires in_data != NULL and in_length >= 1");

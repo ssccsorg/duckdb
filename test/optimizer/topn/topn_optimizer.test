@@ -9,7 +9,10 @@ statement ok
 CREATE TABLE integers(i INTEGER, j INTEGER)
 
 statement ok
-PRAGMA explain_output = OPTIMIZED_ONLY;
+INSERT INTO integers VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)
+
+statement ok
+SET explain_output = 'OPTIMIZED_ONLY';
 
 # standalone limit
 query II

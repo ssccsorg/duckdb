@@ -2,10 +2,9 @@
 #       uses a remote rds server but that's not something we want to run here.
 if (NOT MINGW AND NOT ${WASM_ENABLED})
     duckdb_extension_load(postgres_scanner
-            DONT_LINK
             GIT_URL https://github.com/duckdb/duckdb-postgres
-            GIT_TAG 35ee7df236d661bfad08ad2a8aeb134d11c5a3f4
-            SUBMODULES database-connector
+            GIT_TAG 8b9d0bbe8de4c57fb90d9e2530f9ce39f8c4baf3
             APPLY_PATCHES
+            SUBMODULES database-connector
             )
  endif()

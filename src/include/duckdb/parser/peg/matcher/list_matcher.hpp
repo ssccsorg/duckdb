@@ -3,6 +3,16 @@
 #include "duckdb/parser/peg/matcher.hpp"
 
 namespace duckdb {
+class ListMatcher;
+class ChoiceMatcher;
+
+//! A prepared, uniquely linked group. Members and FIRST data belong to the same matcher allocator.
+struct ListMatchChain {
+	vector<reference<const ListMatcher>> lists;
+	MatcherFirstSet tail_first_set;
+	MatcherFirstSet prefix_first_set;
+	bool has_optional_prefix = false;
+};
 
 class ListMatcher : public Matcher {
 public:
@@ -14,44 +24,35 @@ public:
 	explicit ListMatcher(vector<reference<Matcher>> matchers_p) : Matcher(TYPE), matchers(std::move(matchers_p)) {
 	}
 
-	MatcherResult MatchParseResultInternal(MatchState &state) const override {
-		MatchState list_state(state);
-		vector<reference<ParseResult>> results;
-		// when suppress_suggestions is set, we discard any suggestions added by child matchers
-		auto saved_suggestion_size = suppress_suggestions ? list_state.suggestions.size() : 0;
+	DUCKDB_API arena_ptr<MatchProcess> StartMatch(MatchState &state) const override;
+	//! Prepare after matcher links, flags and FIRST sets are final; unprepared lists use ordinary execution.
+	DUCKDB_API void InitializeListChain();
 
-		optional_idx start_offset;
-		if (auto current = list_state.token_iterator.Current()) {
-			start_offset = optional_idx(current->offset);
+	optional_ptr<const ListMatcher> GetChainChild() const {
+		if (!chain_child_index.IsValid()) {
+			return nullptr;
 		}
-		for (auto &child_matcher : matchers) {
-			auto current = list_state.token_iterator.Current();
-			bool at_autocomplete_cursor = current && current->type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
-			if (!at_autocomplete_cursor) {
-				auto child_result = child_matcher.get().MatchParseResult(list_state);
-				if (!child_result.IsSuccess()) {
-					DiscardSuggestions(list_state, saved_suggestion_size);
-					return MatcherResult::Failure();
-				}
-				if (child_result.HasParseResult()) {
-					results.push_back(*child_result.GetParseResult());
-				}
-				continue;
-			}
-			if (suppress_suggestions) {
-				DiscardSuggestions(list_state, saved_suggestion_size);
-				return MatcherResult::Failure();
-			}
-			if (child_matcher.get().AddSuggestion(list_state) == SuggestionType::OPTIONAL) {
-				continue;
-			}
-			state.token_iterator.SetPosition(list_state.token_iterator);
-			return MatcherResult::Failure();
-		}
-		state.token_iterator.SetPosition(list_state.token_iterator);
-		DiscardSuggestions(list_state, saved_suggestion_size);
-		// Empty name implies it's a subrule, e.g. 'SET'i (StandardAssignment / SetTimeZone)
-		return state.AllocateParseResult<ListParseResult>(std::move(results), name, start_offset);
+		D_ASSERT(IsStructural() && !suppress_suggestions && !matchers.empty());
+		auto &child = matchers[chain_child_index.GetIndex()].get();
+		D_ASSERT(child.IsStructural() && child.Type() == MatcherType::LIST && !child.IsPackratMemoized());
+		auto &list = static_cast<const ListMatcher &>(child);
+		D_ASSERT(!list.suppress_suggestions);
+		return list;
+	}
+
+	idx_t GetChainChildIndex() const {
+		return chain_child_index.GetIndex();
+	}
+
+	optional_ptr<const ChoiceMatcher> GetFirstChoice() const {
+		return first_choice;
+	}
+
+	optional_ptr<const ListMatchChain> GetPreparedChain() const {
+		return prepared_chain;
+	}
+	idx_t GetPreparedChainIndex() const {
+		return prepared_chain_index;
 	}
 
 	SuggestionType AddSuggestionInternal(MatchState &state) const override {
@@ -75,24 +76,22 @@ public:
 			if (!result.empty()) {
 				result += " ";
 			}
-			result += matcher.get().GetName();
+			result += matcher.get().GetPrintName();
 		}
 		return "(" + result + ")";
-	}
-
-private:
-	void DiscardSuggestions(MatchState &state, idx_t saved_suggestion_size) const {
-		if (!suppress_suggestions) {
-			return;
-		}
-		state.suggestions.erase(state.suggestions.begin() + NumericCast<int64_t>(saved_suggestion_size),
-		                        state.suggestions.end());
 	}
 
 public:
 	vector<reference<Matcher>> matchers;
 	//! If true, this matcher will not contribute autocomplete suggestions (used for rules like ExpressionStatement)
 	bool suppress_suggestions = false;
+
+private:
+	friend class MatcherAllocator;
+	optional_idx chain_child_index;
+	optional_ptr<const ChoiceMatcher> first_choice;
+	optional_ptr<const ListMatchChain> prepared_chain;
+	idx_t prepared_chain_index = 0;
 };
 
 } // namespace duckdb
